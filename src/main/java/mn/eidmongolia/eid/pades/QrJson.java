@@ -14,18 +14,19 @@ import java.util.Set;
 import mn.eidmongolia.eid.internal.Text;
 
 /**
- * The «My QR» JSON reader with the Go reference's exact semantics ({@code verifyQR}: {@code utf8.Valid} + encoding/json
- * {@code jsonObject} / {@code jsonString} / {@code jsonInt}), so that every SDK takes the same accept / reject decision
- * on the same bytes:
+ * The strict «My QR» JSON reader — the same rules as the Go reference ({@code verifyQR}: {@code jsonObject} /
+ * {@code jsonString} / {@code jsonInt}, {@code jsonStrict}) and the Swift / Kotlin strict parsers, so that every SDK takes
+ * the same accept / reject decision on the same bytes:
  * <ul>
  *   <li>the text is strict UTF-8; JSON white space is space, tab, CR, LF only (a BOM is an error);</li>
  *   <li>{@link #object}: exactly one object, members in order, no duplicate member name (after unescaping) at that level,
  *       nothing but white space after it; member values are kept as raw text and validated (RFC 8259 grammar) but not
- *       interpreted — duplicate names inside a nested value are not an error (Go);</li>
- *   <li>nesting depth of a member value ≤ {@value #MAX_DEPTH} (Go {@code maxNestingDepth}); the validator is iterative,
- *       so no input can exhaust the stack;</li>
- *   <li>strings decode like Go {@code unquote}: an unpaired UTF-16 surrogate escape becomes U+FFFD (it is not an
- *       error);</li>
+ *       interpreted — duplicate names inside a nested value are not an error;</li>
+ *   <li>at most {@value #MAX_DEPTH} nested arrays / objects, the outer object included; the validator is iterative, so
+ *       no input can exhaust the stack;</li>
+ *   <li>an unpaired UTF-16 surrogate escape ({@code \\ud800}) is never a valid string: {@link #string} returns null for
+ *       it, {@link #loneSurrogate} finds it anywhere in a text (member names decode it to U+FFFD, which every name rule
+ *       then rejects);</li>
  *   <li>{@link #integer}: Go {@code strconv.ParseInt(raw, 10, 64)} — an integer literal that fits an int64
  *       ({@code 1.0}, {@code 1e3} and out-of-range values are not integers).</li>
  * </ul>
@@ -35,11 +36,11 @@ final class QrJson {
     private QrJson() {
     }
 
-    /** U+FFFD, what Go {@code unquote} puts for an unpaired surrogate escape. */
+    /** U+FFFD: an unpaired surrogate escape in a member name (never accepted — see the class comment). */
     private static final char REPLACEMENT = (char) 0xFFFD;
 
-    /** Go encoding/json {@code maxNestingDepth}. */
-    static final int MAX_DEPTH = 10000;
+    /** Nested arrays / objects in one document, the outer object included (System.Text.Json default, Swift / Kotlin). */
+    static final int MAX_DEPTH = 64;
 
     /** One object member: the unescaped name and the value's raw JSON text (no surrounding white space). */
     record Member(String key, String raw) {
@@ -71,7 +72,7 @@ final class QrJson {
                 if (p >= n || s.charAt(p) != '"') return null;
                 int e = skipString(s, p);
                 if (e < 0) return null;
-                String k = unquote(s, p, e);
+                String k = unquote(s, p, e, false);
                 if (!seen.add(k)) return null;
                 p = ws(s, e);
                 if (p >= n || s.charAt(p) != ':') return null;
@@ -97,10 +98,31 @@ final class QrJson {
         return m;
     }
 
-    /** Go {@code jsonString}: the unescaped value when [raw] is a JSON string, else null (absent, null, number …). */
+    /**
+     * Go {@code jsonString}: the unescaped value when [raw] is a JSON string, else null (absent, null, number …, or a
+     * string with an unpaired surrogate escape).
+     */
     static String string(String raw) {
         if (raw == null || raw.isEmpty() || raw.charAt(0) != '"') return null;
-        return unquote(raw, 0, raw.length());
+        return unquote(raw, 0, raw.length(), true);
+    }
+
+    /** [s] (validated JSON text) contains an unpaired UTF-16 surrogate escape in any string (Go {@code jsonLoneSurrogate}). */
+    static boolean loneSurrogate(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) != '\\') continue;
+            if (s.charAt(i + 1) != 'u') {
+                i++;
+                continue;
+            }
+            int r = hex4(s, i + 2);
+            i += 5;
+            if (!Character.isSurrogate((char) r)) continue;
+            int r2 = i + 6 < s.length() && s.charAt(i + 1) == '\\' && s.charAt(i + 2) == 'u' ? hex4(s, i + 3) : -1;
+            if (!Character.isHighSurrogate((char) r) || r2 < 0 || !Character.isLowSurrogate((char) r2)) return true;
+            i += 6;
+        }
+        return false;
     }
 
     /** Go {@code jsonInt}: the value when [raw] is an integer literal within int64, else null. */
@@ -145,7 +167,7 @@ final class QrJson {
         return p;
     }
 
-    /** One JSON value starting at [p] (iterative; depth ≤ {@link #MAX_DEPTH}) → the index after it, or -1. */
+    /** One member value starting at [p] (iterative; ≤ {@link #MAX_DEPTH} − 1 levels below the outer object) → the index after it, or -1. */
     static int skipValue(String s, int p) {
         int n = s.length();
         boolean[] objects = new boolean[16]; // open containers: true = object, false = array
@@ -155,7 +177,7 @@ final class QrJson {
             if (p >= n) return -1;
             char c = s.charAt(p);
             if (c == '{' || c == '[') {
-                if (depth == MAX_DEPTH) return -1;
+                if (depth == MAX_DEPTH - 1) return -1;
                 if (depth == objects.length) objects = Arrays.copyOf(objects, depth * 2);
                 objects[depth++] = c == '{';
                 p = ws(s, p + 1);
@@ -260,10 +282,9 @@ final class QrJson {
     }
 
     /**
-     * Go {@code unquote} of the validated string literal s[a, b): escapes decoded; a {@code \\uXXXX} surrogate is kept only
-     * when it forms a valid pair with an immediately following {@code \\uXXXX}, otherwise it becomes U+FFFD.
+     * The validated string literal s[a, b) unescaped; an unpaired surrogate escape → null when [strict], else U+FFFD.
      */
-    private static String unquote(String s, int a, int b) {
+    private static String unquote(String s, int a, int b, boolean strict) {
         int end = b - 1; // closing quote
         StringBuilder sb = new StringBuilder(end - a);
         for (int i = a + 1; i < end; ) {
@@ -293,6 +314,7 @@ final class QrJson {
                         sb.append(r).append((char) r2);
                         i += 6;
                     } else {
+                        if (strict) return null;
                         sb.append(REPLACEMENT);
                     }
                     break;

@@ -324,41 +324,94 @@ public class QrGoParityTest {
         assertEquals(EidQrException.JWS_MALFORMED, code(signSegments(b64u(header(LEAF, CA)), b64u(p))));
     }
 
-    @Test
-    public void unpairedSurrogateEscapesBecomeReplacementCharacters() {
-        // Go unquote: an unpaired \\uD800 / \\uDC00 is U+FFFD, not an error.
-        String p = payload().replace("\"given_name\":\"Бат\"", "\"given_name\":\"" + u("d800") + "x\",\"" + u("dc00") + "\":\"" + u("d83d") + u("de00") + "\"");
-        EidQr.Result r = EidQr.verify(jws(p), expect(), trust());
-        Map.Entry<String, String> g = r.data().get(1);
-        assertEquals("given_name", g.getKey());
-        assertEquals("\uFFFDx", g.getValue());
-        assertEquals("\uFFFD", r.data().get(2).getKey());
-        assertEquals(new String(Character.toChars(0x1F600)), r.data().get(2).getValue());
-        // Two different unpaired surrogates are the same key after decoding → duplicate → QR_DATA_INVALID.
-        String d = payload().replace("\"given_name\":\"Бат\"", "\"" + u("d800") + "\":\"a\",\"" + u("dbff") + "\":\"b\"");
-        assertEquals(EidQrException.DATA_INVALID, code(jws(d)));
-        // A high surrogate followed by an escaped non-low surrogate: U+FFFD then that character.
-        assertEquals("\uFFFDA", QrJson.string("\"" + u("d800") + u("0041") + "\""));
-        // U+FFFD is 3 UTF-8 bytes: 682 of them + "ab" = 2048 bytes fit, + "abc" does not.
-        String many = u("d800").repeat(682);
-        assertEquals("OK", claimsCode(payload().replace("\"Бат\"", "\"" + many + "ab\"")));
-        assertEquals(EidQrException.DATA_INVALID, claimsCode(payload().replace("\"Бат\"", "\"" + many + "abc\"")));
+    /** The payload with [extra] members appended. */
+    static String payloadWith(String extra) {
+        return payload(Long.toString(IAT), Long.toString(IAT + 300), extra);
     }
 
     @Test
-    public void nestingDepthIsGos() {
-        String ok = "{\"a\":" + "[".repeat(QrJson.MAX_DEPTH) + "]".repeat(QrJson.MAX_DEPTH) + "}";
-        assertNotNull(QrJson.object(ok));
-        String deep = "{\"a\":" + "[".repeat(QrJson.MAX_DEPTH + 1) + "]".repeat(QrJson.MAX_DEPTH + 1) + "}";
-        assertNull(QrJson.object(deep));
-        String objs = "{\"a\":" + "{\"b\":".repeat(QrJson.MAX_DEPTH) + "1" + "}".repeat(QrJson.MAX_DEPTH) + "}";
-        assertNotNull(QrJson.object(objs));
+    public void unpairedSurrogateEscapesAreRejectedEverywhere() {
+        String lone = u("d800");
+        String low = u("dc00");
+        // Where the string is read, the rule of that place decides the code (as 0.3.0): fields value / key, data member
+        // name, source → QR_DATA_INVALID; a claim → QR_CLAIMS_INVALID; header → QR_HEADER_INVALID.
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"Бат\"", "\"" + lone + "x\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"" + low + "\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"source\":", "\"" + low + "\":1,\"source\":"))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"citizenid\"", "\"" + low + "\""))));
+        assertEquals(EidQrException.CLAIMS_INVALID, code(jws(payload().replace("\"iss\":\"https://ca.eidmongolia.mn\"", "\"iss\":\"" + low + "\""))));
+        assertEquals(EidQrException.HEADER_INVALID, code(jws(header(LEAF, CA).replace("eidmn-myqr+jwt", lone), payload())));
+        // A string that is never read (an unknown claim's name or value, at any depth) → QR_JWS_MALFORMED, after the claims.
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws("{\"" + low + "\":1," + payload().substring(1))));
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payloadWith(",\"ext\":[{\"a\":\"" + lone + "\"}]"))));
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payloadWith(",\"ext\":\"" + lone + u("0041") + "\""))));
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payloadWith(",\"ext\":\"" + u("de00") + u("d83d") + "\""))));
+        // A valid pair, an escaped backslash before "u", a literal U+FFFD in a value: accepted.
+        EidQr.Result r = EidQr.verify(jws(payloadWith(",\"ext\":\"" + (char) 92 + (char) 92 + "ud800\"")
+            .replace("\"Бат\"", "\"" + u("d83d") + u("de00") + "\uFFFD\"")), expect(), trust());
+        assertEquals(new String(Character.toChars(0x1F600)) + "\uFFFD", r.data().get(1).getValue());
+        assertNull(QrJson.string("\"" + lone + u("0041") + "\""));
+        assertTrue(QrJson.loneSurrogate("{\"a\":\"" + low + "\"}"));
+        assertFalse(QrJson.loneSurrogate("{\"a\":\"" + u("d83d") + u("de00") + "\"}"));
+    }
+
+    @Test
+    public void fieldKeysFollowTheCaKeyCheck() {
+        // CA checkMyQRKey: 1–64 code points, no C0 / C1 control, no U+FFFD (literal or escaped).
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"" + u("fffd") + "\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"a\uFFFDb\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"a\u0085\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"a" + u("001f") + "\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"\""))));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"reg_no\"", "\"" + "к".repeat(65) + "\""))));
+        assertEquals("OK", code(jws(payload().replace("\"reg_no\"", "\"" + "к".repeat(63) + new String(Character.toChars(0x1F600)) + "\""))));
+    }
+
+    @Test
+    public void nestingDepthIs64() {
+        // 64 nested arrays / objects, the outer object included.
+        int inner = QrJson.MAX_DEPTH - 1;
+        assertNotNull(QrJson.object("{\"a\":" + "[".repeat(inner) + "]".repeat(inner) + "}"));
+        assertNull(QrJson.object("{\"a\":" + "[".repeat(inner + 1) + "]".repeat(inner + 1) + "}"));
+        assertNotNull(QrJson.object("{\"a\":" + "{\"b\":".repeat(inner - 1) + "[1]" + "}".repeat(inner - 1) + "}"));
         // Far beyond the limit: rejected without exhausting the stack (iterative validator).
         assertNull(QrJson.object("{\"a\":" + "[".repeat(400_000) + "}"));
-        // Payload: an unknown claim nested 10000 deep is accepted (Go), 10001 is QR_JWS_MALFORMED.
-        String depth = "[".repeat(QrJson.MAX_DEPTH) + "]".repeat(QrJson.MAX_DEPTH);
-        assertEquals("OK", code(jws(payload(Long.toString(IAT), Long.toString(IAT + 300), ",\"ext\":" + depth))));
-        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payload(Long.toString(IAT), Long.toString(IAT + 300), ",\"ext\":[" + depth + "]"))));
+        String depth = "[".repeat(inner) + "]".repeat(inner);
+        assertEquals("OK", code(jws(payloadWith(",\"ext\":" + depth))));
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payloadWith(",\"ext\":[" + depth + "]"))));
+        assertEquals(EidQrException.HEADER_INVALID, code(jws(header(LEAF, CA).replace("\"PS256\"", "[" + depth + "]"), payload())));
+    }
+
+    @Test
+    public void acceptedClaimsJsonParsesWithAStandardReader() {
+        // claimsJson of every accepted edge case must be consumable by an ordinary strict JSON reader (here the SDK's general
+        // RFC 8259 reader: depth 64, no surrogate tolerance needed because none can be accepted).
+        String[] accepted = {
+            payload(),
+            payloadWith(",\"ext\":{\"a\":1,\"a\":[{\"b\":2,\"b\":3}]}"),
+            payloadWith(",\"ext\":" + "[".repeat(QrJson.MAX_DEPTH - 1) + "]".repeat(QrJson.MAX_DEPTH - 1)),
+            payload().replace("\"Бат\"", "\"" + u("d83d") + u("de00") + "\uFFFD" + u("0000").replace("0000", "0041") + "\""),
+            "\n " + payload() + " \t",
+        };
+        for (String p : accepted) {
+            EidQr.Result r = EidQr.verify(jws(p), expect(), trust());
+            Object v = Json.parse(r.claimsJson().getBytes(StandardCharsets.UTF_8));
+            assertTrue(p, v instanceof Json.Obj);
+            for (Map.Entry<String, String> kv : r.data()) assertTrue(mn.eidmongolia.eid.internal.Text.validSurrogates(kv.getKey() + kv.getValue()));
+        }
+    }
+
+    @Test
+    public void trailingNewlinesAreNotAccepted() {
+        // The regexes are whole-string (Matcher.matches), so a "$" before a final newline cannot pass.
+        assertEquals(EidQrException.JWS_MALFORMED, code(jws(payload()) + "\n"));
+        assertEquals(EidQrException.DATA_INVALID, code(jws(payload().replace("\"citizenid\"", "\"dan\\n\""))));
+        try {
+            EidQr.parse("EIDMN-QR1:" + "A".repeat(42) + "\nA");
+            fail("token with an inner newline");
+        } catch (EidQrException e) {
+            assertEquals(EidQrException.FORMAT_INVALID, e.code());
+        }
     }
 
     @Test
@@ -460,6 +513,25 @@ public class QrGoParityTest {
         assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(older, CA), payload())));
     }
 
+    /** The code and message of a verify call, "OK" on success. */
+    static String message(String jws, EidQr.Trust t) {
+        try {
+            EidQr.verify(jws, expect(), t);
+            return "OK";
+        } catch (EidQrException e) {
+            return e.code() + " " + e.getMessage();
+        }
+    }
+
+    static void assertChain(String want, String jws, EidQr.Trust t) {
+        String got = message(jws, t);
+        assertTrue(got, got.startsWith(EidQrException.CHAIN_INVALID) && got.contains(want));
+    }
+
+    /**
+     * The chain rules with SIGN-shaped leaves (KeyUsage contentCommitment, QcCompliance — so the path is actually built;
+     * the AUTH leaves of the conformance corpus fail KeyUsage first): each fail-closed reason, and the positive control.
+     */
     @Test
     public void failClosedChains() {
         Instant nb = NOW.minusSeconds(86400);
@@ -468,13 +540,16 @@ public class QrGoParityTest {
         byte[] unknownCritical = ext("1.3.6.1.4.1.99999.1", true, Der.nullValue());
         // A CA with nameConstraints (even satisfied) or an unknown critical extension never takes part in a chain.
         byte[] nc = ext("2.5.29.30", false, Der.seq(Der.tlv(0xA0, Der.seq(Der.tlv(0x82, "example.test".getBytes(StandardCharsets.US_ASCII))))));
-        byte[] ncCa = caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 7, nb, na, caBc, nc);
-        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, ncCa), payload())));
-        byte[] critCa = caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 8, nb, na, caBc, unknownCritical);
-        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, critCa), payload())));
+        assertChain("name constraints", jws(header(LEAF, caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 7, nb, na, caBc, nc)), payload()), trust());
+        assertChain("unknown critical", jws(header(LEAF, caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 8, nb, na, caBc, unknownCritical)), payload()), trust());
+        // A critical extension the X.509 parsers understand but the SDK does not handle (inhibitAnyPolicy, policyConstraints).
+        byte[] inhibit = ext("2.5.29.54", true, Der.integer(0));
+        assertChain("unknown critical", jws(header(LEAF, caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 12, nb, na, caBc, inhibit)), payload()), trust());
+        byte[] policyConstraints = ext("2.5.29.36", true, Der.seq(Der.tlv(0x80, new byte[] {0})));
+        assertChain("unknown critical", jws(header(LEAF, caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 13, nb, na, caBc, policyConstraints)), payload()), trust());
         // The leaf with an unknown critical extension.
         byte[] critLeaf = leaf(CA_KEY, ski(CA_KEY.getPublic()), qc(Der.seq(Der.oid(QC_COMPLIANCE))), nb, na, unknownCritical);
-        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(critLeaf, CA), payload())));
+        assertChain("unknown critical", jws(header(critLeaf, CA), payload()), trust());
         // pathLenConstraint 0 on a CA with one intermediate CA below it; the same CA without the limit is fine.
         byte[] midName = name("TEST ONLY QR Mid");
         KeyPair midKey = rsa(2048);
@@ -482,8 +557,28 @@ public class QrGoParityTest {
         byte[] mid = caWith(ROOT_NAME, midName, midKey.getPublic(), ROOT_KEY, 10, nb, na, caBc);
         byte[] underMid = ca(midName, CA_NAME, CA_KEY.getPublic(), midKey, 11, nb, na);
         List<String> skis = List.of(Text.hex(ski(CA_KEY.getPublic())));
-        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, underMid), payload()), trust(List.of(mid0), skis)));
+        assertChain("pathLenConstraint", jws(header(LEAF, underMid), payload()), trust(List.of(mid0), skis));
         assertEquals("OK", code(jws(header(LEAF, underMid), payload()), trust(List.of(mid), skis)));
+        // An intermediate that is not a CA.
+        byte[] notCa = caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 14, nb, na, Der.seq());
+        assertChain("CA", jws(header(LEAF, notCa), payload()), trust());
+    }
+
+    @Test
+    public void issuerWithoutSkiIsAllowedByItsOwnKeyIdNeverTheLeafsAki() {
+        // Issuing CA without SKI; the leaf claims a forged AKI. Allowlist by the CA's RFC 5280 method-1 id → OK; by the
+        // leaf's AKI → QR_CHAIN_INVALID.
+        Instant nb = NOW.minusSeconds(86400);
+        Instant na = NOW.plusSeconds(86400 * 365);
+        byte[] noSki = cert(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY.getPrivate(), 15, nb, na,
+            ext("2.5.29.19", true, Der.seq(Der.bool(true))),
+            ext("2.5.29.15", true, Der.tlv(Der.BIT_STRING, new byte[] {1, 0x06})),
+            ext("2.5.29.35", false, Der.seq(Der.tlv(0x80, ski(ROOT_KEY.getPublic())))));
+        byte[] forged = new byte[20];
+        java.util.Arrays.fill(forged, (byte) 0xAB);
+        byte[] l = leaf(CA_KEY, forged, qc(Der.seq(Der.oid(QC_COMPLIANCE))), nb, na);
+        assertEquals("OK", code(jws(header(l, noSki), payload()), trust(List.of(), List.of(Text.hex(ski(CA_KEY.getPublic()))))));
+        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(l, noSki), payload()), trust(List.of(), List.of(Text.hex(forged)))));
     }
 
     @Test

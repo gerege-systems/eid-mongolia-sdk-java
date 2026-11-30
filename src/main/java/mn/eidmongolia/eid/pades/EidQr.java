@@ -212,6 +212,9 @@ public final class EidQr {
         String etsiAttr = leaf.subjectAttr(Cert.OID_SERIAL_NUMBER);
         String etsi = etsiAttr == null ? "" : etsiAttr;
         Checked ck = checkClaims(c, expect, etsi, now);
+        // Strict JSON: no unpaired surrogate escape anywhere — the read claims rejected it already (QR_CLAIMS_INVALID /
+        // QR_DATA_INVALID); this catches unknown claims, so claimsJson is safe for any JSON reader.
+        if (QrJson.loneSurrogate(ps)) throw err(EidQrException.JWS_MALFORMED, "unpaired surrogate escape in the payload");
         Signer signer = new Signer(leaf.x509, etsi, opt(leaf, "2.5.4.42"), opt(leaf, "2.5.4.4"), opt(leaf, "2.5.4.3"));
         String sha = Text.hex(Cms.sha256(signingInput));
         return new Result(jws, ps, ck.data, ck.source, ck.photo, signer, Instant.ofEpochSecond(ck.iat), sha);
@@ -338,28 +341,34 @@ public final class EidQr {
         List<Cert> inter = new ArrayList<>();
         inter.add(extra);
         inter.addAll(pool.intermediates);
-        List<List<Cert>> chains = goChains(leaf, pool.anchors, inter, at);
-        if (chains.isEmpty()) throw err(EidQrException.CHAIN_INVALID, "the chain does not reach a trusted root");
+        String[] hint = new String[1];
+        List<List<Cert>> chains = goChains(leaf, pool.anchors, inter, at, hint);
+        if (chains.isEmpty()) {
+            throw err(EidQrException.CHAIN_INVALID, "the chain does not reach a trusted root" + (hint[0] == null ? "" : " (" + hint[0] + ")"));
+        }
         if (leaf.hasUnhandledCritical()) throw err(EidQrException.CHAIN_INVALID, "unknown critical extension (" + leaf.serialRef() + ")");
         // Fail-closed (Go caFailClosed): drop chains through a CA (anchor included) with name constraints or an unknown
         // critical extension; then the issuer allowlist over the remaining chains, by the issuer's own key identifier (its
         // SKI, else RFC 5280 method 1) — never the leaf's AKI.
         boolean any = false;
+        String reason = null;
         for (List<Cert> ch : chains) {
-            boolean ok = true;
+            String bad = null;
             for (Cert ca : ch.subList(1, ch.size())) {
-                if (ca.extensionValue(Cert.OID_NAME_CONSTRAINTS) != null || ca.hasUnhandledCritical()) {
-                    ok = false;
-                    break;
-                }
+                if (ca.extensionValue(Cert.OID_NAME_CONSTRAINTS) != null) bad = "CA with name constraints (" + ca.serialRef() + ")";
+                else if (ca.hasUnhandledCritical()) bad = "CA with an unknown critical extension (" + ca.serialRef() + ")";
+                if (bad != null) break;
             }
-            if (!ok) continue;
+            if (bad != null) {
+                if (reason == null) reason = bad;
+                continue;
+            }
             any = true;
             if (ch.size() < 2) continue;
             Cert is = ch.get(1);
             if (pool.allowed.contains(Text.hex(is.keyIdentifier()))) return is;
         }
-        if (!any) throw err(EidQrException.CHAIN_INVALID, "every chain has a CA with name constraints or an unknown critical extension");
+        if (!any) throw err(EidQrException.CHAIN_INVALID, "no valid chain: " + reason);
         throw err(EidQrException.CHAIN_INVALID, "issuing CA not allowed");
     }
 
@@ -376,7 +385,7 @@ public final class EidQr {
      * of the chain (Go {@code alreadyInChain}: same subject, key and subjectAltName). A leaf that is itself an anchor
      * yields the chain [leaf].
      */
-    static List<List<Cert>> goChains(Cert leaf, List<Cert> anchors, List<Cert> intermediates, Instant at) {
+    static List<List<Cert>> goChains(Cert leaf, List<Cert> anchors, List<Cert> intermediates, Instant at, String[] hint) {
         List<Cert> roots = distinct(anchors);
         List<List<Cert>> out = new ArrayList<>();
         if (roots.contains(leaf)) {
@@ -385,25 +394,30 @@ public final class EidQr {
         }
         List<Cert> chain = new ArrayList<>();
         chain.add(leaf);
-        buildChains(chain, roots, distinct(intermediates), at, new int[1], out);
+        buildChains(chain, roots, distinct(intermediates), at, new int[1], out, hint);
         return out;
     }
 
-    private static void buildChains(List<Cert> chain, List<Cert> roots, List<Cert> inters, Instant at, int[] checks, List<List<Cert>> out) {
+    private static void buildChains(List<Cert> chain, List<Cert> roots, List<Cert> inters, Instant at, int[] checks, List<List<Cert>> out,
+                                    String[] hint) {
         Cert child = chain.get(chain.size() - 1);
         for (int pass = 0; pass < 2; pass++) {
             boolean root = pass == 0;
             for (Cert cand : potentialParents(root ? roots : inters, child)) {
                 if (alreadyInChain(cand, chain)) continue;
                 if (++checks[0] > MAX_SIGNATURE_CHECKS) return;
-                if (!child.issuedBy(cand)) continue;
-                if (at.isBefore(cand.x509.getNotBefore().toInstant()) || at.isAfter(cand.x509.getNotAfter().toInstant())) continue;
-                if (!root && !cand.isCa()) continue;
-                if (!cand.allowsPath(chain.size() - 1)) continue;
+                String bad = !child.issuedBy(cand) ? "issuer signature / CA rights"
+                    : at.isBefore(cand.x509.getNotBefore().toInstant()) || at.isAfter(cand.x509.getNotAfter().toInstant()) ? "CA not valid at the chain time"
+                    : !root && !cand.isCa() ? "intermediate is not a CA"
+                    : !cand.allowsPath(chain.size() - 1) ? "pathLenConstraint exceeded" : null;
+                if (bad != null) {
+                    if (hint[0] == null) hint[0] = bad + " (" + cand.serialRef() + ")";
+                    continue;
+                }
                 List<Cert> next = new ArrayList<>(chain);
                 next.add(cand);
                 if (root) out.add(next);
-                else buildChains(next, roots, inters, at, checks, out);
+                else buildChains(next, roots, inters, at, checks, out, hint);
             }
         }
     }
@@ -705,7 +719,7 @@ public final class EidQr {
         int n = 0;
         for (int i = 0; i < k.length(); ) {
             int r = k.codePointAt(i);
-            if (r <= 0x1F || (r >= 0x7F && r <= 0x9F)) return false;
+            if (r <= 0x1F || (r >= 0x7F && r <= 0x9F) || r == 0xFFFD) return false; // CA checkMyQRKey
             n++;
             i += Character.charCount(r);
         }
