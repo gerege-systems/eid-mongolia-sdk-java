@@ -94,7 +94,7 @@ public final class EidQr {
      * Trust settings; every null field has a default.
      *
      * @param anchors            trusted roots (null/empty = the embedded Mongolian National Root CA)
-     * @param intermediates      intermediate CAs (null = the embedded 02–05); x5c[1] is always only an intermediate candidate
+     * @param intermediates      intermediate CAs (null = the embedded 02–04, Go CitizenIntermediatesPEM); x5c[1] is always only an intermediate candidate
      * @param allowedIssuerSkis  SKI (hex, ":" allowed) of the CA that issued the leaf (null/empty = {@link #CITIZEN_ISSUING_CA_SKI})
      * @param revocation         null = the leaf's AIA OCSP via {@link mn.eidmongolia.eid.OcspRevocationChecker} (hard-fail;
      *                           OCSP «unknown» = revoked, thisUpdate within 48 h — the Go / TS rule)
@@ -270,7 +270,8 @@ public final class EidQr {
 
         static Pool of(Trust t) {
             List<Cert> anchors = t.anchors() != null && !t.anchors().isEmpty() ? certs(t.anchors(), "anchors") : List.of(EidChain.nationalRoot());
-            List<Cert> inter = t.intermediates() != null ? certs(t.intermediates(), "intermediates") : EidChain.intermediates();
+            // Default = 02, 03, 04 (Go CitizenIntermediatesPEM) — not the organisation CA 05 the PAdES checks also load.
+            List<Cert> inter = t.intermediates() != null ? certs(t.intermediates(), "intermediates") : EidChain.intermediates().subList(0, 3);
             Set<String> allowed = new HashSet<>();
             List<String> src = t.allowedIssuerSkis() != null && !t.allowedIssuerSkis().isEmpty() ? t.allowedIssuerSkis() : List.of(CITIZEN_ISSUING_CA_SKI);
             for (String s : src) {

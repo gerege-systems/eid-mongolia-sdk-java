@@ -160,7 +160,7 @@ for (Map.Entry<String, String> f : r.data()) show(f.getKey(), f.getValue());   /
 QcCompliance, олгогчийн SKI ∈ зөвшөөрөгдсөн (анхдагч 04 `EidQr.CITIZEN_ISSUING_CA_SKI`), RSA ≥ 2048 → цуцлалт (анхдагч AIA-ийн
 OCSP, hard-fail) → RSASSA-PSS SHA-256 (salt 32) → `iss`, `sub`, `statement`, `aud` (том/жижиг үсэг ялгахгүй), `sid`, `nonce`,
 0 < exp − iat ≤ 300, ±60 с → `data` хязгаар. `EidQr.Trust(anchors, intermediates, allowedIssuerSkis, revocation,
-revocationSoftFail)` — null бол шигтгэсэн үндэсний root + 02–05, олгогч 04, OCSP.
+revocationSoftFail)` — null бол шигтгэсэн үндэсний root + 02–04, олгогч 04, OCSP.
 
 Кодууд (`EidQrException.code()`): `QR_FORMAT_INVALID`, `QR_JWS_MALFORMED`, `QR_HEADER_INVALID`, `QR_CHAIN_INVALID`,
 `QR_CERT_REVOKED`, `QR_REVOCATION_UNKNOWN`, `QR_SIGNATURE_INVALID`, `QR_CLAIMS_INVALID`, `QR_AUDIENCE_MISMATCH`,

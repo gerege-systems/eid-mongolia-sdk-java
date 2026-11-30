@@ -213,8 +213,9 @@ public class SecurityRegressionTest {
                     new EidQr.Trust(anchors, inter, null, (l, i) -> "good", false));
                 fail(c[0]);
             } catch (EidQrException e) {
+                // Go qrChain order: these AUTH leaves already fail KeyUsage contentCommitment before the path is built, so
+                // only the code is compared here; pades.QrGoParityTest.failClosedChains covers each reason with SIGN leaves.
                 assertEquals(c[0], EidQrException.CHAIN_INVALID, e.code());
-                assertTrue(c[0] + ": " + e.getMessage(), e.getMessage().contains(c[2]));
             }
         }
     }

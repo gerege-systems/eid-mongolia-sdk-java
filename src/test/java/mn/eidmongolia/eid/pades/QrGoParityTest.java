@@ -126,11 +126,18 @@ public class QrGoParityTest {
 
     /** A CA: basicConstraints CA:TRUE, keyUsage keyCertSign + cRLSign, SKI, AKI = the signer's key id. */
     static byte[] ca(byte[] issuer, byte[] subject, PublicKey pub, KeyPair signer, long serial, Instant nb, Instant na) {
-        return cert(issuer, subject, pub, signer.getPrivate(), serial, nb, na,
-            ext("2.5.29.19", true, Der.seq(Der.bool(true))),
+        return caWith(issuer, subject, pub, signer, serial, nb, na, Der.seq(Der.bool(true)));
+    }
+
+    /** {@link #ca} with the given basicConstraints value and extra extensions. */
+    static byte[] caWith(byte[] issuer, byte[] subject, PublicKey pub, KeyPair signer, long serial, Instant nb, Instant na, byte[] bc, byte[]... extra) {
+        List<byte[]> exts = new ArrayList<>(List.of(
+            ext("2.5.29.19", true, bc),
             ext("2.5.29.15", true, Der.tlv(Der.BIT_STRING, new byte[] {1, 0x06})),
             ext("2.5.29.14", false, Der.octets(ski(pub))),
-            ext("2.5.29.35", false, Der.seq(Der.tlv(0x80, ski(signer.getPublic())))));
+            ext("2.5.29.35", false, Der.seq(Der.tlv(0x80, ski(signer.getPublic()))))));
+        exts.addAll(List.of(extra));
+        return cert(issuer, subject, pub, signer.getPrivate(), serial, nb, na, exts.toArray(new byte[0][]));
     }
 
     static byte[] qc(byte[]... statements) {
@@ -138,12 +145,14 @@ public class QrGoParityTest {
     }
 
     /** P-CITIZEN-SIGN-like leaf: CA:FALSE, keyUsage digitalSignature + contentCommitment, AKI, qcStatements [qcValue]. */
-    static byte[] leaf(KeyPair signer, byte[] aki, byte[] qcValue, Instant nb, Instant na) {
-        return cert(CA_NAME, leafName(), LEAF_KEY.getPublic(), signer.getPrivate(), serial++, nb, na,
+    static byte[] leaf(KeyPair signer, byte[] aki, byte[] qcValue, Instant nb, Instant na, byte[]... extra) {
+        List<byte[]> exts = new ArrayList<>(List.of(
             ext("2.5.29.19", true, Der.seq()),
             ext("2.5.29.15", true, Der.tlv(Der.BIT_STRING, new byte[] {6, (byte) 0xC0})),
             ext("2.5.29.35", false, Der.seq(Der.tlv(0x80, aki))),
-            ext("1.3.6.1.5.5.7.1.3", false, qcValue));
+            ext("1.3.6.1.5.5.7.1.3", false, qcValue)));
+        exts.addAll(List.of(extra));
+        return cert(CA_NAME, leafName(), LEAF_KEY.getPublic(), signer.getPrivate(), serial++, nb, na, exts.toArray(new byte[0][]));
     }
 
     static X509Certificate x509(byte[] der) {
@@ -273,7 +282,7 @@ public class QrGoParityTest {
         String dup = payload().replaceFirst("\\{", "{\"iss\":\"https://ca.example.test\",");
         assertEquals(EidQrException.JWS_MALFORMED, code(jws(dup)));
         // The same name written with an escape is a duplicate after unescaping.
-        String esc = payload().replaceFirst("\\{", "{\"" + u("0069") + "ss\":\"https://ca.eidmongolia.mn\",");
+        String esc = "{\"" + u("0069") + "ss\":\"https://ca.eidmongolia.mn\"," + payload().substring(1);
         assertEquals(EidQrException.JWS_MALFORMED, code(jws(esc)));
         // Header member twice.
         String h = header(LEAF, CA).replaceFirst("\\{", "{\"typ\":\"eidmn-myqr+jwt\",");
@@ -449,6 +458,32 @@ public class QrGoParityTest {
         assertEquals("OK", code(jws(header(old, CA), payload())));
         byte[] older = leaf(CA_KEY, ski(CA_KEY.getPublic()), qc(Der.seq(Der.oid(QC_COMPLIANCE))), NOW.minusSeconds(86400), NOW.minusSeconds(51));
         assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(older, CA), payload())));
+    }
+
+    @Test
+    public void failClosedChains() {
+        Instant nb = NOW.minusSeconds(86400);
+        Instant na = NOW.plusSeconds(86400 * 365);
+        byte[] caBc = Der.seq(Der.bool(true));
+        byte[] unknownCritical = ext("1.3.6.1.4.1.99999.1", true, Der.nullValue());
+        // A CA with nameConstraints (even satisfied) or an unknown critical extension never takes part in a chain.
+        byte[] nc = ext("2.5.29.30", false, Der.seq(Der.tlv(0xA0, Der.seq(Der.tlv(0x82, "example.test".getBytes(StandardCharsets.US_ASCII))))));
+        byte[] ncCa = caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 7, nb, na, caBc, nc);
+        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, ncCa), payload())));
+        byte[] critCa = caWith(ROOT_NAME, CA_NAME, CA_KEY.getPublic(), ROOT_KEY, 8, nb, na, caBc, unknownCritical);
+        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, critCa), payload())));
+        // The leaf with an unknown critical extension.
+        byte[] critLeaf = leaf(CA_KEY, ski(CA_KEY.getPublic()), qc(Der.seq(Der.oid(QC_COMPLIANCE))), nb, na, unknownCritical);
+        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(critLeaf, CA), payload())));
+        // pathLenConstraint 0 on a CA with one intermediate CA below it; the same CA without the limit is fine.
+        byte[] midName = name("TEST ONLY QR Mid");
+        KeyPair midKey = rsa(2048);
+        byte[] mid0 = caWith(ROOT_NAME, midName, midKey.getPublic(), ROOT_KEY, 9, nb, na, Der.seq(Der.bool(true), Der.integer(0)));
+        byte[] mid = caWith(ROOT_NAME, midName, midKey.getPublic(), ROOT_KEY, 10, nb, na, caBc);
+        byte[] underMid = ca(midName, CA_NAME, CA_KEY.getPublic(), midKey, 11, nb, na);
+        List<String> skis = List.of(Text.hex(ski(CA_KEY.getPublic())));
+        assertEquals(EidQrException.CHAIN_INVALID, code(jws(header(LEAF, underMid), payload()), trust(List.of(mid0), skis)));
+        assertEquals("OK", code(jws(header(LEAF, underMid), payload()), trust(List.of(mid), skis)));
     }
 
     @Test

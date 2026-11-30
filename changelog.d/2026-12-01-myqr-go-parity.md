@@ -14,7 +14,8 @@
   - Цаг: `iat` / `exp`-ийн int64 арифметик Go-тойгоо ижил (хэт их / бага утга `QR_EXPIRED` / `QR_NOT_YET_VALID`-ийн аль
     нэгийг Go-той адил өгнө); `aud`-ийг Go `strings.EqualFold`-оор тулгана.
   - Итгэлийн тохиргоо (Go `NewValidator`): сул RSA түлхүүртэй anchor / intermediate, hex биш `allowedIssuerSkis` →
-    `IllegalArgumentException` (JWS-ийг шалгахаас өмнө); SKI-ийн зай, `:`-ийг Go шиг хасна.
+    `IllegalArgumentException` (JWS-ийг шалгахаас өмнө); SKI-ийн зай, `:`-ийг Go шиг хасна. `Trust.intermediates` null
+    бол шигтгэсэн 02–04 (Go `CitizenIntermediatesPEM`; өмнө нь байгууллагын 05-ыг ч оруулдаг байв).
 - Go-той таарахын тулд зөөлөрсөн (Go-ийн зан): хос үүсгээгүй surrogate escape (`\ud800`) нь алдаа биш, U+FFFD болно;
   үл мэдэх claim-ийн утга доторх давхардсан нэр, гүн (≤ 10000) зөвшөөрөгдөнө; qcStatement-ийн tag class-ийг шалгахгүй.
 - Нийтийн API өөрчлөгдөөгүй. CA-ийн гаргасан хүчинтэй QR (header яг alg/typ/x5c, `iss` байгаа, `photo` байхгүй бол

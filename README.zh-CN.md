@@ -160,7 +160,7 @@ for (Map.Entry<String, String> f : r.data()) show(f.getKey(), f.getValue());   /
 QcCompliance，颁发者的 SKI ∈ 允许集合（默认 04 `EidQr.CITIZEN_ISSUING_CA_SKI`），RSA ≥ 2048 → 吊销（默认为 AIA 中的
 OCSP，hard-fail）→ RSASSA-PSS SHA-256（salt 32）→ `iss`、`sub`、`statement`、`aud`（不区分大小写）、`sid`、`nonce`、
 0 < exp − iat ≤ 300、±60 s → `data` 限制。`EidQr.Trust(anchors, intermediates, allowedIssuerSkis, revocation,
-revocationSoftFail)`——为 null 时使用内置的国家 root + 02–05、颁发者 04、OCSP。
+revocationSoftFail)`——为 null 时使用内置的国家 root + 02–04、颁发者 04、OCSP。
 
 代码（`EidQrException.code()`）：`QR_FORMAT_INVALID`、`QR_JWS_MALFORMED`、`QR_HEADER_INVALID`、`QR_CHAIN_INVALID`、
 `QR_CERT_REVOKED`、`QR_REVOCATION_UNKNOWN`、`QR_SIGNATURE_INVALID`、`QR_CLAIMS_INVALID`、`QR_AUDIENCE_MISMATCH`、
