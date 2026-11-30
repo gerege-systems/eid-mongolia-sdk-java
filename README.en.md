@@ -160,7 +160,7 @@ Verification (the same as Go / TS / .NET, using the CA's `myqr_vectors.json`): J
 QcCompliance, the issuer's SKI ∈ the allowed set (default 04 `EidQr.CITIZEN_ISSUING_CA_SKI`), RSA ≥ 2048 → revocation (default the AIA's
 OCSP, hard-fail) → RSASSA-PSS SHA-256 (salt 32) → `iss`, `sub`, `statement`, `aud` (case-insensitive), `sid`, `nonce`,
 0 < exp − iat ≤ 300, ±60 s → `data` limits. `EidQr.Trust(anchors, intermediates, allowedIssuerSkis, revocation,
-revocationSoftFail)` — for null, the embedded national root + 02–05, issuer 04, OCSP.
+revocationSoftFail)` — for null, the embedded national root + 02–04, issuer 04, OCSP.
 
 Codes (`EidQrException.code()`): `QR_FORMAT_INVALID`, `QR_JWS_MALFORMED`, `QR_HEADER_INVALID`, `QR_CHAIN_INVALID`,
 `QR_CERT_REVOKED`, `QR_REVOCATION_UNKNOWN`, `QR_SIGNATURE_INVALID`, `QR_CLAIMS_INVALID`, `QR_AUDIENCE_MISMATCH`,

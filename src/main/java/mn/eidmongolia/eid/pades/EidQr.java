@@ -5,7 +5,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.Signature;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
-import java.security.interfaces.RSAPublicKey;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
@@ -24,7 +23,6 @@ import mn.eidmongolia.eid.EidException;
 import mn.eidmongolia.eid.OcspRevocationChecker;
 import mn.eidmongolia.eid.RevocationStatus;
 import mn.eidmongolia.eid.internal.Cert;
-import mn.eidmongolia.eid.internal.Der;
 import mn.eidmongolia.eid.internal.Text;
 
 /**
@@ -57,8 +55,8 @@ public final class EidQr {
     static final int MIN_RSA_BITS = 2048;
 
     private static final String OID_QC_STATEMENTS = "1.3.6.1.5.5.7.1.3";
-    private static final String OID_QC_COMPLIANCE = "0.4.0.1862.1.1";
     private static final String OID_KEY_USAGE = "2.5.29.15";
+    private static final String OID_SUBJECT_ALT_NAME = "2.5.29.17";
 
     private static final Pattern TOKEN_RE = Pattern.compile("^[A-Za-z0-9_-]{43}$");
     private static final Pattern SEG_RE = Pattern.compile("^[A-Za-z0-9_-]+$");
@@ -96,7 +94,7 @@ public final class EidQr {
      * Trust settings; every null field has a default.
      *
      * @param anchors            trusted roots (null/empty = the embedded Mongolian National Root CA)
-     * @param intermediates      intermediate CAs (null = the embedded 02–05); x5c[1] is always only an intermediate candidate
+     * @param intermediates      intermediate CAs (null = the embedded 02–04, Go CitizenIntermediatesPEM); x5c[1] is always only an intermediate candidate
      * @param allowedIssuerSkis  SKI (hex, ":" allowed) of the CA that issued the leaf (null/empty = {@link #CITIZEN_ISSUING_CA_SKI})
      * @param revocation         null = the leaf's AIA OCSP via {@link mn.eidmongolia.eid.OcspRevocationChecker} (hard-fail;
      *                           OCSP «unknown» = revoked, thisUpdate within 48 h — the Go / TS rule)
@@ -158,7 +156,9 @@ public final class EidQr {
      */
     public static Result verify(String jws, Expect expect, Trust trust) {
         if (expect == null) throw new NullPointerException("expect");
-        Trust t = trust == null ? Trust.DEFAULT : trust;
+        // Trust first (Go NewValidator): a bad trust configuration is an IllegalArgumentException, whatever the JWS.
+        Pool pool = Pool.of(trust == null ? Trust.DEFAULT : trust);
+        Trust t = pool.trust;
         Instant now = expect.now() != null ? expect.now() : Instant.now();
 
         // 1. Structure.
@@ -167,25 +167,12 @@ public final class EidQr {
         if (seg.length != 3) throw err(EidQrException.JWS_MALFORMED, "not a compact JWS");
         for (String x : seg) if (!SEG_RE.matcher(x).matches()) throw err(EidQrException.JWS_MALFORMED, "not a compact JWS");
 
-        // 2–3. Header.
-        byte[][] ders = parseHeader(seg[0]);
-        Cert leaf;
-        Cert inter;
-        try {
-            leaf = Cert.parse(ders[0]);
-            inter = Cert.parse(ders[1]);
-        } catch (Exception e) {
-            throw err(EidQrException.HEADER_INVALID, "x5c is not a certificate");
-        }
+        // 2–3. Header + x5c (Go parseQRHeader).
+        Cert[] x5c = parseHeader(seg[0]);
+        Cert leaf = x5c[0];
 
-        // 4. Chain + leaf profile. rp-conformance/2 first (Go qrChain): no weak RSA key in x5c, then one SERIALNUMBER and one
-        // CN at most — the identity must not depend on which duplicate a parser picks.
-        if (leaf.weakRsaKey()) throw err(EidQrException.CHAIN_INVALID, "weak RSA key (" + leaf.serialRef() + ")");
-        if (leaf.subjectAttrCount(Cert.OID_SERIAL_NUMBER) > 1 || leaf.subjectAttrCount(Cert.OID_COMMON_NAME) > 1) {
-            throw err(EidQrException.CHAIN_INVALID, "subject has more than one SERIALNUMBER or CN (" + leaf.serialRef() + ")");
-        }
-        if (inter.weakRsaKey()) throw err(EidQrException.CHAIN_INVALID, "x5c[1] weak RSA key (" + inter.serialRef() + ")");
-        Cert issuer = checkChain(leaf, inter, t, now);
+        // 4. Chain + leaf profile (Go qrChain).
+        Cert issuer = checkChain(leaf, x5c[1], pool, now);
 
         // 5. Revocation.
         String status;
@@ -218,15 +205,19 @@ public final class EidQr {
 
         // 7–12. Payload.
         byte[] pb = b64UrlOrNull(seg[1]);
-        if (pb == null) throw err(EidQrException.JWS_MALFORMED, "payload is not base64url");
-        Json.Obj c = objectOrNull(pb);
+        String ps = pb == null ? null : QrJson.utf8(pb);
+        if (ps == null) throw err(EidQrException.JWS_MALFORMED, "payload is not base64url / UTF-8");
+        List<QrJson.Member> c = QrJson.object(ps);
         if (c == null) throw err(EidQrException.JWS_MALFORMED, "payload is not a JSON object");
         String etsiAttr = leaf.subjectAttr(Cert.OID_SERIAL_NUMBER);
         String etsi = etsiAttr == null ? "" : etsiAttr;
         Checked ck = checkClaims(c, expect, etsi, now);
+        // Strict JSON: no unpaired surrogate escape anywhere — the read claims rejected it already (QR_CLAIMS_INVALID /
+        // QR_DATA_INVALID); this catches unknown claims, so claimsJson is safe for any JSON reader.
+        if (QrJson.loneSurrogate(ps)) throw err(EidQrException.JWS_MALFORMED, "unpaired surrogate escape in the payload");
         Signer signer = new Signer(leaf.x509, etsi, opt(leaf, "2.5.4.42"), opt(leaf, "2.5.4.4"), opt(leaf, "2.5.4.3"));
         String sha = Text.hex(Cms.sha256(signingInput));
-        return new Result(jws, new String(pb, StandardCharsets.UTF_8), ck.data, ck.source, ck.photo, signer, Instant.ofEpochSecond(ck.iat), sha);
+        return new Result(jws, ps, ck.data, ck.source, ck.photo, signer, Instant.ofEpochSecond(ck.iat), sha);
     }
 
     private static String opt(Cert c, String oid) {
@@ -234,137 +225,332 @@ public final class EidQr {
         return v == null || v.isEmpty() ? null : v;
     }
 
-    private static byte[][] parseHeader(String seg0) {
+    /** Go {@code parseQRHeader}: exactly {alg: PS256, typ, x5c: [2 strict standard-base64 DER certificates]}. */
+    private static Cert[] parseHeader(String seg0) {
         byte[] hb = b64UrlOrNull(seg0);
-        if (hb == null) throw err(EidQrException.HEADER_INVALID, "header is not base64url");
-        Json.Obj h = objectOrNull(hb);
-        if (h == null) throw err(EidQrException.HEADER_INVALID, "header is not a JSON object");
-        List<String> names = new ArrayList<>(h.keys);
-        Collections.sort(names);
-        if (!names.equals(Arrays.asList("alg", "typ", "x5c"))) throw err(EidQrException.HEADER_INVALID, "header members are not exactly alg, typ, x5c");
-        if (!"PS256".equals(h.get("alg"))) throw err(EidQrException.HEADER_INVALID, "alg is not PS256");
-        if (!JWS_TYPE.equals(h.get("typ"))) throw err(EidQrException.HEADER_INVALID, "typ is not " + JWS_TYPE);
-        Object x5c = h.get("x5c");
-        if (!(x5c instanceof List) || ((List<?>) x5c).size() != 2) throw err(EidQrException.HEADER_INVALID, "x5c is not an array of 2");
-        byte[][] ders = new byte[2][];
+        String hs = hb == null ? null : QrJson.utf8(hb);
+        if (hs == null) throw err(EidQrException.HEADER_INVALID, "header is not base64url / UTF-8");
+        List<QrJson.Member> members = QrJson.object(hs);
+        if (members == null) throw err(EidQrException.HEADER_INVALID, "header is not a JSON object");
+        if (members.size() != 3) throw err(EidQrException.HEADER_INVALID, "header members are not exactly alg, typ, x5c");
+        Map<String, String> h = QrJson.map(members);
+        if (!"PS256".equals(QrJson.string(h.get("alg")))) throw err(EidQrException.HEADER_INVALID, "alg is not PS256");
+        if (!JWS_TYPE.equals(QrJson.string(h.get("typ")))) throw err(EidQrException.HEADER_INVALID, "typ is not " + JWS_TYPE);
+        List<String> x5c = QrJson.array(h.get("x5c"));
+        if (x5c == null || x5c.size() != 2) throw err(EidQrException.HEADER_INVALID, "x5c is not an array of 2");
+        Cert[] out = new Cert[2];
         for (int i = 0; i < 2; i++) {
-            Object e = ((List<?>) x5c).get(i);
-            if (!(e instanceof String) || ((String) e).isEmpty()) throw err(EidQrException.HEADER_INVALID, "x5c element empty or not a string");
-            ders[i] = stdB64OrNull((String) e);
-            if (ders[i] == null) throw err(EidQrException.HEADER_INVALID, "x5c is not standard base64");
-        }
-        return ders;
-    }
-
-    private static List<Cert> certs(List<X509Certificate> l) {
-        List<Cert> out = new ArrayList<>();
-        for (X509Certificate x : l) {
+            String e = QrJson.string(x5c.get(i));
+            if (e == null || e.isEmpty()) throw err(EidQrException.HEADER_INVALID, "x5c element empty or not a string");
+            byte[] der = stdB64OrNull(e);
+            if (der == null) throw err(EidQrException.HEADER_INVALID, "x5c is not standard base64");
             try {
-                out.add(Cert.parse(x.getEncoded()));
-            } catch (CertificateEncodingException e) {
-                throw new IllegalArgumentException("trust certificate", e);
+                out[i] = Cert.parse(der);
+            } catch (RuntimeException x) {
+                throw err(EidQrException.HEADER_INVALID, "x5c is not a certificate");
             }
         }
         return out;
     }
 
-    private static boolean validWithSkew(Cert c, Instant now) {
-        long n = now.toEpochMilli();
-        return n >= c.x509.getNotBefore().getTime() - SKEW_SECONDS * 1000 && n <= c.x509.getNotAfter().getTime() + SKEW_SECONDS * 1000;
+    /**
+     * The resolved trust (Go {@code NewValidator}): anchors, intermediates and the issuer allowlist. A trust certificate
+     * with a weak RSA key, or an allowlist entry that is not a hex key identifier, is a configuration error
+     * ({@link IllegalArgumentException}).
+     */
+    private static final class Pool {
+        final Trust trust;
+        final List<Cert> anchors;
+        final List<Cert> intermediates;
+        final Set<String> allowed;
+
+        private Pool(Trust trust, List<Cert> anchors, List<Cert> intermediates, Set<String> allowed) {
+            this.trust = trust;
+            this.anchors = anchors;
+            this.intermediates = intermediates;
+            this.allowed = allowed;
+        }
+
+        static Pool of(Trust t) {
+            List<Cert> anchors = t.anchors() != null && !t.anchors().isEmpty() ? certs(t.anchors(), "anchors") : List.of(EidChain.nationalRoot());
+            // Default = 02, 03, 04 (Go CitizenIntermediatesPEM) — not the organisation CA 05 the PAdES checks also load.
+            List<Cert> inter = t.intermediates() != null ? certs(t.intermediates(), "intermediates") : EidChain.intermediates().subList(0, 3);
+            Set<String> allowed = new HashSet<>();
+            List<String> src = t.allowedIssuerSkis() != null && !t.allowedIssuerSkis().isEmpty() ? t.allowedIssuerSkis() : List.of(CITIZEN_ISSUING_CA_SKI);
+            for (String s : src) {
+                String k = (s == null ? "" : s).strip().replace(":", "").toLowerCase(Locale.ROOT);
+                if (!isHex(k)) throw new IllegalArgumentException("eid: Trust.allowedIssuerSkis: \"" + s + "\" is not a hex key identifier");
+                allowed.add(k);
+            }
+            return new Pool(t, anchors, inter, allowed);
+        }
+
+        private static List<Cert> certs(List<X509Certificate> l, String field) {
+            List<Cert> out = new ArrayList<>();
+            for (X509Certificate x : l) {
+                Cert c;
+                try {
+                    if (x == null) throw new IllegalArgumentException("eid: Trust." + field + ": null certificate");
+                    c = Cert.parse(x.getEncoded());
+                } catch (CertificateEncodingException e) {
+                    throw new IllegalArgumentException("eid: Trust." + field + ": certificate", e);
+                }
+                if (c.weakRsaKey()) {
+                    throw new IllegalArgumentException("eid: Trust." + field + ": weak RSA key (< " + MIN_RSA_BITS + " bits or bad exponent; " + c.serialRef() + ")");
+                }
+                out.add(c);
+            }
+            return out;
+        }
+
+        private static boolean isHex(String s) {
+            if (s.isEmpty() || s.length() % 2 != 0) return false;
+            for (int i = 0; i < s.length(); i++) if (Text.hexVal(s.charAt(i)) < 0) return false;
+            return true;
+        }
     }
 
     /**
-     * Builds leaf → x5c[1] / intermediates → a trust anchor (subject/issuer, signature, CA + keyCertSign), checks every
-     * element's validity with ±60 s and the leaf profile; returns the leaf's issuer.
+     * §6.1 step 4, Go {@code qrChain} rule for rule: the leaf is not a CA, an RSA key ≥ 2048 bits with an odd exponent ≥ 3,
+     * one SERIALNUMBER and one CN at most, x5c[1] without a weak RSA key, validity ± 60 s, KeyUsage contentCommitment,
+     * level ≥ QUALIFIED (qcStatements); then every chain leaf → (x5c[1] ∪ intermediates) → anchors as Go crypto/x509
+     * {@code Verify} builds them ({@link #goChains}), without the ones through a CA with name constraints or an unknown
+     * critical extension; the first remaining chain whose direct issuer's key identifier is allowed wins. Returns that
+     * issuer.
      */
-    private static Cert checkChain(Cert leaf, Cert inter, Trust t, Instant now) {
-        List<Cert> anchors = t.anchors() != null && !t.anchors().isEmpty() ? certs(t.anchors()) : List.of(EidChain.nationalRoot());
-        List<Cert> pool = new ArrayList<>();
-        pool.add(inter);
-        pool.addAll(t.intermediates() != null ? certs(t.intermediates()) : EidChain.intermediates());
-        List<Cert> path = new ArrayList<>();
-        path.add(leaf);
-        Cert cur = leaf;
-        boolean anchored = false;
-        for (int step = 0; step < 8 && !anchored; step++) {
-            Cert root = null;
-            for (Cert a : anchors) {
-                if (cur.issuedBy(a)) {
-                    root = a;
-                    break;
-                }
-            }
-            if (root != null) {
-                if (!root.equals(cur)) path.add(root);
-                anchored = true;
-                break;
-            }
-            Cert next = null;
-            for (Cert c : pool) {
-                if (!path.contains(c) && cur.issuedBy(c)) {
-                    next = c;
-                    break;
-                }
-            }
-            if (next == null) break;
-            path.add(next);
-            cur = next;
-            if (anchors.contains(cur)) anchored = true;
-        }
-        if (!anchored || path.size() < 2) throw err(EidQrException.CHAIN_INVALID, "the chain does not reach a trusted root");
-        // Fail-closed like the RP validator (TS verifyChain): no unknown critical extension anywhere, no CA with name
-        // constraints, pathLenConstraint (CAs below it, the leaf not counted), CA RSA keys ≥ 2048.
-        for (int i = 0; i < path.size(); i++) {
-            Cert c = path.get(i);
-            if (c.hasUnhandledCritical()) throw err(EidQrException.CHAIN_INVALID, "unknown critical extension (" + c.serialRef() + ")");
-            if (i == 0) continue;
-            if (c.extensionValue(Cert.OID_NAME_CONSTRAINTS) != null) {
-                throw err(EidQrException.CHAIN_INVALID, "CA with name constraints (" + c.serialRef() + ")");
-            }
-            Integer pathLen = c.maxPathLen();
-            if (pathLen != null && i - 1 > pathLen) throw err(EidQrException.CHAIN_INVALID, "pathLenConstraint exceeded (" + c.serialRef() + ")");
-            if (c.weakRsaKey()) throw err(EidQrException.CHAIN_INVALID, "CA RSA key weak (" + c.serialRef() + ")");
-        }
-        for (Cert c : path) {
-            if (!validWithSkew(c, now)) throw err(EidQrException.CHAIN_INVALID, "certificate not valid now (" + c.serialRef() + ")");
-        }
-        Cert issuer = path.get(1);
+    private static Cert checkChain(Cert leaf, Cert extra, Pool pool, Instant now) {
         if (leaf.isCa()) throw err(EidQrException.CHAIN_INVALID, "the leaf is a CA certificate");
+        if (!leaf.isRsa() || leaf.weakRsaKey()) throw err(EidQrException.CHAIN_INVALID, "not an RSA ≥ 2048 key (or bad exponent)");
+        // The identity must not depend on which duplicate a parser picks.
+        if (leaf.subjectAttrCount(Cert.OID_SERIAL_NUMBER) > 1 || leaf.subjectAttrCount(Cert.OID_COMMON_NAME) > 1) {
+            throw err(EidQrException.CHAIN_INVALID, "subject has more than one SERIALNUMBER or CN (" + leaf.serialRef() + ")");
+        }
+        if (extra.weakRsaKey()) throw err(EidQrException.CHAIN_INVALID, "x5c[1] weak RSA key (" + extra.serialRef() + ")");
+        Instant nb = leaf.x509.getNotBefore().toInstant();
+        Instant na = leaf.x509.getNotAfter().toInstant();
+        if (now.plusSeconds(SKEW_SECONDS).isBefore(nb) || now.minusSeconds(SKEW_SECONDS).isAfter(na)) {
+            throw err(EidQrException.CHAIN_INVALID, "certificate not valid now (" + leaf.serialRef() + ")");
+        }
         boolean[] ku = leaf.x509.getKeyUsage();
         if (leaf.extensionValue(OID_KEY_USAGE) == null || ku == null || ku.length < 2 || !ku[1]) {
             throw err(EidQrException.CHAIN_INVALID, "KeyUsage without contentCommitment");
         }
-        if (!isQualified(leaf)) throw err(EidQrException.CHAIN_INVALID, "certificate is not QUALIFIED (no QcCompliance)");
-        List<String> allowed = new ArrayList<>();
-        List<String> src = t.allowedIssuerSkis() != null && !t.allowedIssuerSkis().isEmpty() ? t.allowedIssuerSkis() : List.of(CITIZEN_ISSUING_CA_SKI);
-        for (String s : src) allowed.add(s.replace(":", "").toLowerCase(Locale.ROOT));
-        // The found issuer's SKI (or its method-1 key id when it has none) — never the leaf's own AKI (Go qrChain v2).
-        byte[] ski = issuer.keyIdentifier();
-        if (ski.length == 0 || !allowed.contains(Text.hex(ski))) throw err(EidQrException.CHAIN_INVALID, "issuing CA not allowed");
-        if (!(leaf.publicKey() instanceof RSAPublicKey) || ((RSAPublicKey) leaf.publicKey()).getModulus().bitLength() < MIN_RSA_BITS) {
-            throw err(EidQrException.CHAIN_INVALID, "not an RSA ≥ 2048 key");
+        if (!isQualified(leaf)) throw err(EidQrException.CHAIN_INVALID, "certificate is not QUALIFIED (qcStatements missing, without QcCompliance or malformed)");
+        // Chain time: now clamped into the leaf's validity (Go chainTime) — the CAs get no clock skew.
+        Instant at = now.isBefore(nb) ? nb : now.isAfter(na) ? na : now;
+        List<Cert> inter = new ArrayList<>();
+        inter.add(extra);
+        inter.addAll(pool.intermediates);
+        String[] hint = new String[1];
+        List<List<Cert>> chains = goChains(leaf, pool.anchors, inter, at, hint);
+        if (chains.isEmpty()) {
+            throw err(EidQrException.CHAIN_INVALID, "the chain does not reach a trusted root" + (hint[0] == null ? "" : " (" + hint[0] + ")"));
         }
-        return issuer;
+        if (leaf.hasUnhandledCritical()) throw err(EidQrException.CHAIN_INVALID, "unknown critical extension (" + leaf.serialRef() + ")");
+        // Fail-closed (Go caFailClosed): drop chains through a CA (anchor included) with name constraints or an unknown
+        // critical extension; then the issuer allowlist over the remaining chains, by the issuer's own key identifier (its
+        // SKI, else RFC 5280 method 1) — never the leaf's AKI.
+        boolean any = false;
+        String reason = null;
+        for (List<Cert> ch : chains) {
+            String bad = null;
+            for (Cert ca : ch.subList(1, ch.size())) {
+                if (ca.extensionValue(Cert.OID_NAME_CONSTRAINTS) != null) bad = "CA with name constraints (" + ca.serialRef() + ")";
+                else if (ca.hasUnhandledCritical()) bad = "CA with an unknown critical extension (" + ca.serialRef() + ")";
+                if (bad != null) break;
+            }
+            if (bad != null) {
+                if (reason == null) reason = bad;
+                continue;
+            }
+            any = true;
+            if (ch.size() < 2) continue;
+            Cert is = ch.get(1);
+            if (pool.allowed.contains(Text.hex(is.keyIdentifier()))) return is;
+        }
+        if (!any) throw err(EidQrException.CHAIN_INVALID, "no valid chain: " + reason);
+        throw err(EidQrException.CHAIN_INVALID, "issuing CA not allowed");
     }
 
-    /** qcStatements contains QcCompliance (QUALIFIED/QSCD). Broken → false. */
+    /** Go crypto/x509 {@code maxChainSignatureChecks}. */
+    private static final int MAX_SIGNATURE_CHECKS = 100;
+
+    /**
+     * Go crypto/x509 {@code Certificate.Verify} with {@code KeyUsages: [Any]}: every chain leaf → … → anchor at [at],
+     * depth first, anchors before intermediates at each step, parents in Go {@code findPotentialParents} order (AKI = SKI,
+     * then one of them absent, then mismatched — a mismatch does not exclude a parent). A parent must have the child's
+     * issuer name byte for byte, pass Go {@code CheckSignatureFrom} ({@link Cert#issuedBy}: v3 needs basicConstraints,
+     * cA, keyCertSign when keyUsage has any bit, a SHA-2 RSA / RSASSA-PSS / ECDSA signature) and Go {@code isValid}
+     * (validity at [at] without skew, an intermediate must be a CA, pathLenConstraint), and must not repeat a certificate
+     * of the chain (Go {@code alreadyInChain}: same subject, key and subjectAltName). A leaf that is itself an anchor
+     * yields the chain [leaf].
+     */
+    static List<List<Cert>> goChains(Cert leaf, List<Cert> anchors, List<Cert> intermediates, Instant at, String[] hint) {
+        List<Cert> roots = distinct(anchors);
+        List<List<Cert>> out = new ArrayList<>();
+        if (roots.contains(leaf)) {
+            out.add(List.of(leaf));
+            return out;
+        }
+        List<Cert> chain = new ArrayList<>();
+        chain.add(leaf);
+        buildChains(chain, roots, distinct(intermediates), at, new int[1], out, hint);
+        return out;
+    }
+
+    private static void buildChains(List<Cert> chain, List<Cert> roots, List<Cert> inters, Instant at, int[] checks, List<List<Cert>> out,
+                                    String[] hint) {
+        Cert child = chain.get(chain.size() - 1);
+        for (int pass = 0; pass < 2; pass++) {
+            boolean root = pass == 0;
+            for (Cert cand : potentialParents(root ? roots : inters, child)) {
+                if (alreadyInChain(cand, chain)) continue;
+                if (++checks[0] > MAX_SIGNATURE_CHECKS) return;
+                String bad = !child.issuedBy(cand) ? "issuer signature / CA rights"
+                    : at.isBefore(cand.x509.getNotBefore().toInstant()) || at.isAfter(cand.x509.getNotAfter().toInstant()) ? "CA not valid at the chain time"
+                    : !root && !cand.isCa() ? "intermediate is not a CA"
+                    : !cand.allowsPath(chain.size() - 1) ? "pathLenConstraint exceeded" : null;
+                if (bad != null) {
+                    if (hint[0] == null) hint[0] = bad + " (" + cand.serialRef() + ")";
+                    continue;
+                }
+                List<Cert> next = new ArrayList<>(chain);
+                next.add(cand);
+                if (root) out.add(next);
+                else buildChains(next, roots, inters, at, checks, out, hint);
+            }
+        }
+    }
+
+    /** Go {@code CertPool.AddCert}: one entry per distinct certificate (by DER), first occurrence kept. */
+    private static List<Cert> distinct(List<Cert> l) {
+        List<Cert> out = new ArrayList<>();
+        for (Cert c : l) if (!out.contains(c)) out.add(c);
+        return out;
+    }
+
+    private static List<Cert> potentialParents(List<Cert> pool, Cert child) {
+        byte[] aki = keyId(child, true);
+        List<Cert> match = new ArrayList<>();
+        List<Cert> one = new ArrayList<>();
+        List<Cert> mismatch = new ArrayList<>();
+        for (Cert p : pool) {
+            if (!Arrays.equals(p.rawSubject, child.rawIssuer)) continue;
+            byte[] ski = keyId(p, false);
+            if (Arrays.equals(ski, aki)) match.add(p);
+            else if (ski.length == 0 || aki.length == 0) one.add(p);
+            else mismatch.add(p);
+        }
+        match.addAll(one);
+        match.addAll(mismatch);
+        return match;
+    }
+
+    private static byte[] keyId(Cert c, boolean authority) {
+        try {
+            return authority ? c.authorityKeyId() : c.subjectKeyId();
+        } catch (RuntimeException e) {
+            return new byte[0];
+        }
+    }
+
+    private static boolean alreadyInChain(Cert cand, List<Cert> chain) {
+        byte[] san = cand.extensionValue(OID_SUBJECT_ALT_NAME);
+        for (Cert c : chain) {
+            if (!Arrays.equals(cand.rawSubject, c.rawSubject) || !Arrays.equals(cand.rawSubjectPublicKeyInfo, c.rawSubjectPublicKeyInfo)) continue;
+            byte[] other = c.extensionValue(OID_SUBJECT_ALT_NAME);
+            if (san == null && other == null) return true;
+            if (san == null || other == null) return false;
+            if (Arrays.equals(san, other)) return true;
+        }
+        return false;
+    }
+
+    /** DER content of OID 0.4.0.1862.1.1 (QcCompliance). */
+    private static final byte[] QC_COMPLIANCE = {0x04, 0x00, (byte) 0x8e, 0x46, 0x01, 0x01};
+
+    /**
+     * Go {@code CertificateLevelOf(leaf, RAW_DIGEST_SIGNATURE)} ≥ QUALIFIED: qcStatements present, its value a DER
+     * SEQUENCE (nothing after it) of elements whose tag number is 16 (Go does not check the class or the constructed
+     * bit), each starting with an OBJECT IDENTIFIER (Go encoding/asn1 limits: minimal tag and length, sub-identifiers ≤
+     * 2^31 − 1 minimally encoded; bytes after the OID ignored), and one of them QcCompliance. Absent → ADVANCED (false);
+     * malformed → false (Go: error).
+     */
     static boolean isQualified(Cert c) {
         byte[] v = c.extensionValue(OID_QC_STATEMENTS);
         if (v == null) return false;
-        try {
-            Der.Tlv seq = Der.parse(v);
-            if (seq.tag != Der.SEQUENCE || seq.end != v.length) return false;
-            boolean compliance = false;
-            for (Der.Tlv st : seq.children()) {
-                if (st.tag != Der.SEQUENCE) return false;
-                Der.Tlv oid = st.child(0);
-                if (oid.tag != Der.OID) return false;
-                compliance |= oid.oid().equals(OID_QC_COMPLIANCE);
-            }
-            return compliance;
-        } catch (Exception e) {
-            return false;
+        int[] seq = asn1(v, 0, v.length);
+        if (seq == null || seq[0] != 0 || seq[1] != 1 || seq[2] != 16 || seq[4] != v.length) return false;
+        boolean compliance = false;
+        for (int p = seq[3]; p < seq[4]; ) {
+            int[] st = asn1(v, p, seq[4]);
+            if (st == null || st[2] != 16) return false;
+            int[] oid = asn1(v, st[3], st[4]);
+            if (oid == null || oid[0] != 0 || oid[1] != 0 || oid[2] != 6 || !oidContent(v, oid[3], oid[4])) return false;
+            compliance |= Arrays.equals(Arrays.copyOfRange(v, oid[3], oid[4]), QC_COMPLIANCE);
+            p = st[4];
         }
+        return compliance;
+    }
+
+    /**
+     * Go encoding/asn1 {@code parseTagAndLength} at b[off, lim): {class, constructed (0/1), tag number, content start,
+     * end}, or null (truncated, non-minimal tag or length, indefinite length).
+     */
+    private static int[] asn1(byte[] b, int off, int lim) {
+        if (off >= lim) return null;
+        int b0 = b[off++] & 0xff;
+        int tag = b0 & 0x1f;
+        if (tag == 0x1f) {
+            long t = base128(b, off, lim);
+            if (t < 0) return null;
+            off = (int) (t >>> 32);
+            tag = (int) t;
+            if (tag < 0x1f) return null;
+        }
+        if (off >= lim) return null;
+        int l0 = b[off++] & 0xff;
+        long len;
+        if ((l0 & 0x80) == 0) {
+            len = l0;
+        } else {
+            int n = l0 & 0x7f;
+            if (n == 0) return null;
+            len = 0;
+            for (int i = 0; i < n; i++) {
+                if (off >= lim || len >= 1 << 23) return null;
+                len = (len << 8) | (b[off++] & 0xff);
+                if (len == 0) return null;
+            }
+            if (len < 0x80) return null;
+        }
+        if (len > lim - off) return null;
+        return new int[] {b0 >> 6, (b0 >> 5) & 1, tag, off, off + (int) len};
+    }
+
+    /** Go {@code parseBase128Int}: (next offset << 32) | value, or -1 (> 5 bytes, leading 0x80, > 2^31 − 1, truncated). */
+    private static long base128(byte[] b, int off, int lim) {
+        long v = 0;
+        for (int shifted = 0; off < lim; shifted++) {
+            if (shifted == 5) return -1;
+            int x = b[off] & 0xff;
+            if (shifted == 0 && x == 0x80) return -1;
+            v = (v << 7) | (x & 0x7f);
+            off++;
+            if ((x & 0x80) == 0) return v > Integer.MAX_VALUE ? -1 : ((long) off << 32) | v;
+        }
+        return -1;
+    }
+
+    /** Go {@code parseObjectIdentifier}: non-empty, every sub-identifier a valid {@link #base128}. */
+    private static boolean oidContent(byte[] b, int off, int end) {
+        if (off >= end) return false;
+        while (off < end) {
+            long t = base128(b, off, end);
+            if (t < 0) return false;
+            off = (int) (t >>> 32);
+        }
+        return true;
     }
 
     /** The shared default checker (its cache spans calls), created on first use. */
@@ -400,26 +586,31 @@ public final class EidQr {
         byte[] photo;
     }
 
-    static Checked checkClaims(Json.Obj c, Expect expect, String etsi, Instant now) {
-        String iss = expect.issuer() == null || expect.issuer().isEmpty() ? DEFAULT_ISSUER : expect.issuer();
-        if (!iss.equals(str(c, "iss"))) throw err(EidQrException.CLAIMS_INVALID, "iss mismatch");
-        String sub = str(c, "sub");
-        if (sub == null || etsi.isEmpty() || !sub.equals(etsi)) throw err(EidQrException.CLAIMS_INVALID, "sub does not match the certificate serialNumber");
-        String rpName = str(c, "rp_name");
-        String statement = str(c, "statement");
-        String nonce = str(c, "nonce");
-        String sid = str(c, "sid");
-        String aud = str(c, "aud");
-        if (rpName == null || statement == null || nonce == null || sid == null || aud == null) {
-            throw err(EidQrException.CLAIMS_INVALID, "rp_name/statement/nonce/sid/aud are not strings");
+    /** Go time: seconds from 0001-01-01 to the Unix epoch ({@code unixToInternal}). */
+    private static final long UNIX_TO_INTERNAL = 62135596800L;
+
+    /** §6.1 steps 7–12 on the payload members (Go {@code parseQRPayload}; same checks, same order of error codes). */
+    static Checked checkClaims(List<QrJson.Member> members, Expect expect, String etsi, Instant now) {
+        Map<String, String> c = QrJson.map(members);
+        String iss = QrJson.string(c.get("iss"));
+        String sub = QrJson.string(c.get("sub"));
+        String aud = QrJson.string(c.get("aud"));
+        String rpName = QrJson.string(c.get("rp_name"));
+        String sid = QrJson.string(c.get("sid"));
+        String nonce = QrJson.string(c.get("nonce"));
+        String statement = QrJson.string(c.get("statement"));
+        if (iss == null || sub == null || aud == null || rpName == null || sid == null || nonce == null || statement == null) {
+            throw err(EidQrException.CLAIMS_INVALID, "iss/sub/aud/rp_name/sid/nonce/statement are not strings");
         }
-        Long iat = integer(c, "iat");
-        Long exp = integer(c, "exp");
+        Long iat = QrJson.integer(c.get("iat"));
+        Long exp = QrJson.integer(c.get("exp"));
         if (iat == null || exp == null) throw err(EidQrException.CLAIMS_INVALID, "iat/exp are not integers");
+        String wantIss = expect.issuer() == null || expect.issuer().isEmpty() ? DEFAULT_ISSUER : expect.issuer();
+        if (!iss.equals(wantIss)) throw err(EidQrException.CLAIMS_INVALID, "iss mismatch");
+        if (sub.isEmpty() || !sub.equals(etsi)) throw err(EidQrException.CLAIMS_INVALID, "sub does not match the certificate serialNumber");
         if (!statement.equals(statement(rpName))) throw err(EidQrException.CLAIMS_INVALID, "statement does not match the template");
         // 8–10.
-        if (expect.rpUuid() == null || expect.rpUuid().isEmpty()
-            || !aud.toLowerCase(Locale.ROOT).equals(expect.rpUuid().toLowerCase(Locale.ROOT))) {
+        if (expect.rpUuid() == null || expect.rpUuid().isEmpty() || !equalFold(aud, expect.rpUuid())) {
             throw err(EidQrException.AUDIENCE_MISMATCH, "aud (RP UUID) mismatch");
         }
         if (expect.sessionId() == null || expect.sessionId().isEmpty() || !sid.equals(expect.sessionId())) {
@@ -428,73 +619,87 @@ public final class EidQr {
         if (expect.nonce() == null || expect.nonce().isEmpty() || !nonce.equals(expect.nonce())) {
             throw err(EidQrException.NONCE_MISMATCH, "nonce mismatch");
         }
-        // 11.
+        // 11. int64 arithmetic exactly as Go: exp − iat wraps; time.Unix(s, 0) keeps s + 62135596800 in an int64 (wraps),
+        // Time.Add saturates; whole seconds compared (iat has no fraction, so now's fraction never decides).
         long span = exp - iat;
         if (span <= 0 || span > MAX_AGE_SECONDS) throw err(EidQrException.CLAIMS_INVALID, "exp − iat is not in (0, 300]");
-        long nowMs = now.toEpochMilli();
-        if (iat > (nowMs / 1000.0) + SKEW_SECONDS) throw err(EidQrException.NOT_YET_VALID, "iat in the future");
-        // In seconds as double: (exp + skew) * 1000 wrapped for |exp| > ~9.2e15 and let a far-past exp pass (Go: QR_EXPIRED).
-        if (!(nowMs / 1000.0 < (double) exp + SKEW_SECONDS)) throw err(EidQrException.EXPIRED, "presentation expired");
+        long nowSec = now.getEpochSecond() + UNIX_TO_INTERNAL;
+        if (iat + UNIX_TO_INTERNAL > nowSec + SKEW_SECONDS) throw err(EidQrException.NOT_YET_VALID, "iat in the future");
+        long expSec = exp + UNIX_TO_INTERNAL;
+        long expEnd = expSec + SKEW_SECONDS;
+        if (expEnd < expSec) expEnd = Long.MAX_VALUE;
+        if (nowSec >= expEnd) throw err(EidQrException.EXPIRED, "presentation expired");
         // 12.
-        Object d = c.get("data");
-        if (d == null) throw err(EidQrException.DATA_INVALID, "data missing");
-        Checked out = checkData(d);
+        Checked out = checkData(c.get("data"));
         out.iat = iat;
         return out;
+    }
+
+    /**
+     * Go {@code strings.EqualFold}: equal under simple Unicode case folding, code point by code point (ASCII letters by
+     * case; e.g. KELVIN SIGN = k, LONG S = s; U+0130 / U+0131 fold only to themselves).
+     */
+    static boolean equalFold(String s, String t) {
+        int i = 0;
+        int j = 0;
+        while (i < s.length() && j < t.length()) {
+            int sr = s.codePointAt(i);
+            int tr = t.codePointAt(j);
+            i += Character.charCount(sr);
+            j += Character.charCount(tr);
+            if (sr == tr) continue;
+            if (tr < sr) {
+                int x = tr;
+                tr = sr;
+                sr = x;
+            }
+            if (tr < 0x80) {
+                if (sr >= 'A' && sr <= 'Z' && tr == sr + 'a' - 'A') continue;
+                return false;
+            }
+            if (simpleFold(sr) != simpleFold(tr)) return false;
+        }
+        return i == s.length() && j == t.length();
+    }
+
+    private static int simpleFold(int r) {
+        return r == 0x130 || r == 0x131 ? r : Character.toLowerCase(Character.toUpperCase(r));
     }
 
     static String statement(String rpName) {
         return "Та " + rpName + "-д «Миний мэдээлэл» хэсгийн бүх мэдээллийг хуваалцах гэж байна";
     }
 
-    private static Checked checkData(Object d) {
-        if (!(d instanceof Json.Obj)) throw err(EidQrException.DATA_INVALID, "data is not an object");
-        Json.Obj o = (Json.Obj) d;
-        String source = null;
-        Object fields = null;
-        String photoB64 = null;
-        Set<String> seen = new HashSet<>();
-        for (int i = 0; i < o.keys.size(); i++) {
-            String name = o.keys.get(i);
-            Object v = o.values.get(i);
-            if (!seen.add(name)) throw err(EidQrException.DATA_INVALID, "duplicate member in data");
-            switch (name) {
-                case "source":
-                    if (!(v instanceof String)) throw err(EidQrException.DATA_INVALID, "source is not a string");
-                    source = (String) v;
-                    break;
-                case "fields":
-                    fields = v;
-                    break;
-                case "photo":
-                    if (!(v instanceof String)) throw err(EidQrException.DATA_INVALID, "photo is not a string");
-                    photoB64 = (String) v;
-                    break;
-                default:
-                    throw err(EidQrException.DATA_INVALID, "extra member in data");
+    /** Go {@code parseQRData} (§6.1 step 12, §1.3 limits). Error texts carry no key or value. */
+    private static Checked checkData(String raw) {
+        List<QrJson.Member> members = QrJson.object(raw);
+        if (members == null) throw err(EidQrException.DATA_INVALID, "data is not an object");
+        for (QrJson.Member m : members) {
+            if (!m.key().equals("source") && !m.key().equals("fields") && !m.key().equals("photo")) {
+                throw err(EidQrException.DATA_INVALID, "extra member in data");
             }
         }
+        Map<String, String> o = QrJson.map(members);
+        String source = QrJson.string(o.get("source"));
         if (source == null || !SOURCE_RE.matcher(source).matches()) throw err(EidQrException.DATA_INVALID, "source invalid");
-        if (!(fields instanceof Json.Obj)) throw err(EidQrException.DATA_INVALID, "fields is not an object");
-        Json.Obj f = (Json.Obj) fields;
+        List<QrJson.Member> fields = QrJson.object(o.get("fields"));
+        if (fields == null) throw err(EidQrException.DATA_INVALID, "fields is not an object");
+        if (fields.size() > MAX_FIELDS) throw err(EidQrException.DATA_INVALID, "fields > 128");
         List<Map.Entry<String, String>> list = new ArrayList<>();
-        Set<String> keys = new HashSet<>();
-        for (int i = 0; i < f.keys.size(); i++) {
-            if (list.size() >= MAX_FIELDS) throw err(EidQrException.DATA_INVALID, "fields > 128");
-            String key = f.keys.get(i);
-            Object v = f.values.get(i);
-            if (!(v instanceof String)) throw err(EidQrException.DATA_INVALID, "value is not a string");
-            String val = (String) v;
-            if (!wellFormed(key) || !wellFormed(val)) throw err(EidQrException.DATA_INVALID, "invalid UTF-16");
-            if (!keys.add(key)) throw err(EidQrException.DATA_INVALID, "duplicate key in fields");
+        for (QrJson.Member f : fields) {
+            String key = f.key();
             if (!keyOk(key)) throw err(EidQrException.DATA_INVALID, "key invalid (1–64 code points, no control characters)");
+            String val = QrJson.string(f.raw());
+            if (val == null) throw err(EidQrException.DATA_INVALID, "value is not a string");
             if (val.getBytes(StandardCharsets.UTF_8).length > MAX_VALUE_BYTES || val.indexOf('\0') >= 0) {
-                throw err(EidQrException.DATA_INVALID, "value > 2048 bytes or invalid");
+                throw err(EidQrException.DATA_INVALID, "value > 2048 bytes or contains U+0000");
             }
             list.add(new AbstractMap.SimpleImmutableEntry<>(key, val));
         }
         byte[] photo = null;
-        if (photoB64 != null) {
+        if (o.containsKey("photo")) {
+            String photoB64 = QrJson.string(o.get("photo"));
+            if (photoB64 == null) throw err(EidQrException.DATA_INVALID, "photo is not a string");
             photo = stdB64OrNull(photoB64);
             if (photo == null || photo.length > MAX_PHOTO_BYTES || photo.length < 3 || photo[0] != (byte) 0xFF || photo[1] != (byte) 0xD8
                 || photo[2] != (byte) 0xFF) {
@@ -510,47 +715,30 @@ public final class EidQr {
         return out;
     }
 
-    private static boolean wellFormed(String s) {
-        return Text.validSurrogates(s);
-    }
-
     private static boolean keyOk(String k) {
         int n = 0;
         for (int i = 0; i < k.length(); ) {
             int r = k.codePointAt(i);
-            if (r <= 0x1F || (r >= 0x7F && r <= 0x9F)) return false;
+            if (r <= 0x1F || (r >= 0x7F && r <= 0x9F) || r == 0xFFFD) return false; // CA checkMyQRKey
             n++;
             i += Character.charCount(r);
         }
         return n >= 1 && n <= MAX_KEY_CHARS;
     }
 
-    private static String str(Json.Obj o, String name) {
-        Object v = o.get(name);
-        return v instanceof String ? (String) v : null;
-    }
-
-    private static Long integer(Json.Obj o, String name) {
-        Object v = o.get(name);
-        return v instanceof Json.Num ? ((Json.Num) v).exactLong() : null;
-    }
-
-    private static Json.Obj objectOrNull(byte[] b) {
-        try {
-            Object v = Json.parse(b);
-            return v instanceof Json.Obj ? (Json.Obj) v : null;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
+    /**
+     * Go {@code base64.RawURLEncoding.Strict()}: unpadded base64url whose unused trailing bits are zero (canonical) — the
+     * JDK decoder ignores those bits, so the re-encoding must give the same string.
+     */
     static byte[] b64UrlOrNull(String s) {
         if (!SEG_RE.matcher(s).matches() || s.length() % 4 == 1) return null;
+        byte[] b;
         try {
-            return Base64.getUrlDecoder().decode(s);
+            b = Base64.getUrlDecoder().decode(s);
         } catch (IllegalArgumentException e) {
             return null;
         }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(b).equals(s) ? b : null;
     }
 
     /** Strict standard base64 (padded, no line breaks, canonical): re-encoding must give the same string. */
