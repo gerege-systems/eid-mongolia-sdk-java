@@ -165,15 +165,15 @@ public class QrTest {
             Instant.ofEpochSecond(e.getLong("now")));
         String payload = new String(java.util.Base64.getUrlDecoder().decode(ok.getString("jws").split("\\.")[1]),
             java.nio.charset.StandardCharsets.UTF_8);
-        Json.Obj claims = (Json.Obj) Json.parse(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        String etsi = claims.getString("sub");
+        List<QrJson.Member> claims = QrJson.object(payload);
+        String etsi = QrJson.string(QrJson.map(claims).get("sub"));
         // The untouched claims pass; only iat/exp change below.
         EidQr.checkClaims(claims, exp, etsi, exp.now());
         long far = -15_000_000_000_000_000L;
         String bad = payload.replaceFirst("\"iat\":-?\\d+", "\"iat\":" + (far - 300)).replaceFirst("\"exp\":-?\\d+", "\"exp\":" + far);
         assertTrue(bad, bad.contains("\"exp\":" + far) && bad.contains("\"iat\":" + (far - 300)));
         try {
-            EidQr.checkClaims((Json.Obj) Json.parse(bad.getBytes(java.nio.charset.StandardCharsets.UTF_8)), exp, etsi, exp.now());
+            EidQr.checkClaims(QrJson.object(bad), exp, etsi, exp.now());
             throw new AssertionError("far-past exp accepted");
         } catch (EidQrException x) {
             assertEquals(EidQrException.EXPIRED, x.code());
