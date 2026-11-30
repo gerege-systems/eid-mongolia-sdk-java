@@ -2,6 +2,42 @@
 
 Бүх өөрчлөлт `changelog.d/`-ээр орж, release бүрд энд нэгтгэгдэнэ.
 
+## 0.3.1 — 2026-12-01
+
+Same artifact and coordinates. «My QR» verification (`EidQr.verify`, `EidClient.qr()`) now takes the same decision and
+error code as the Go reference (v0.32.1) and the other SDKs on every input; valid presentations produced by the CA are
+unaffected. No public member removed. Read **Upgrade notes** — a misconfigured trust now fails loudly.
+
+### Security
+
+- **Canonical base64url:** header, payload and signature segments must be canonical (unused trailing bits zero); the
+  JDK decoder ignored those bits, so one signature was accepted under several texts.
+- **Strict JSON:** duplicate members are rejected at the header / payload / `data` / `fields` level (a duplicated payload
+  claim used to let the last one win); a UTF-8 BOM is not white space; an unpaired surrogate escape is never accepted
+  (in a read string the code of that place, in an unknown claim `QR_JWS_MALFORMED`); at most 64 nested arrays /
+  objects; the iterative parser cannot exhaust the stack; `fields` keys follow the CA's key rule (no U+FFFD).
+  `claimsJson` of an accepted presentation is readable by any strict JSON reader.
+- **Chain building as Go `x509.Verify`:** every path with backtracking (a dead-end first path used to hide a valid
+  one), CA validity at the leaf-clamped time without clock skew, qcStatements parsed with Go `encoding/asn1` rules,
+  fail-closed reasons (name constraints, unhandled critical extensions incl. inhibitAnyPolicy / policyConstraints,
+  pathLen, non-CA) reported in the message.
+- **Claims:** `iat` / `exp` use Go's int64 time arithmetic (extreme values give Go's codes); `aud` is compared like Go
+  `strings.EqualFold`.
+
+### Upgrade notes (from 0.3.0)
+
+- A weak RSA certificate (< 2048 bits, even or < 3 exponent) in `EidQr.Trust` anchors / intermediates, or an empty /
+  non-hex `allowedIssuerSkis` entry, now throws `IllegalArgumentException` on every verify call, before the JWS is read
+  (was `QR_CHAIN_INVALID` or silently ignored). Fix the trust configuration; the embedded default trust is unaffected.
+- `Trust.intermediates` null means the embedded 02–04 (was 02–05; 05 is the organisation CA, never on a citizen path).
+- Presentations with a lone surrogate escape in an unknown claim, nesting deeper than 64, duplicate members or
+  non-canonical base64url are now rejected — the CA never produces them.
+
+### Release preparation
+
+- Version 0.3.1 (`build.gradle.kts` default; the tag sets it for JitPack and the release workflow); README (mn/en/zh)
+  install snippets and support-matrix heading.
+
 ## 0.3.0 — 2026-11-27
 
 Same artifact and coordinates (`com.github.gerege-systems:eid-mongolia-sdk-java`, `Automatic-Module-Name`
