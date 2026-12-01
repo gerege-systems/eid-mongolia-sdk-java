@@ -102,7 +102,7 @@ final class SignatureRevision {
         if (vis == null) {
             // Invisible (digitorus createVisualSignature, invisible): first page.
             StringBuilder fld = new StringBuilder("<<\n  /Type /Annot\n  /Subtype /Widget\n  /Rect [0 0 0 0]\n");
-            page = firstPage(rd, root.get("Pages"), rd.trailer.get("Root").ref(), 0);
+            page = firstPage(rd, root.get("Pages"), rd.trailer.get("Root").ref(), 0, new Appearance.PageTreeBudget());
             if (page != null) {
                 PdfRef pr = (PdfRef) page[1];
                 fld.append("  /P ").append(pr.id()).append(' ').append(pr.gen()).append(" R\n");
@@ -216,20 +216,25 @@ final class SignatureRevision {
         inc.writeObject(pageRef.id(), Text.latin1(b.toString()), pageRef.gen());
     }
 
-    /** First /Page of the /Pages tree (digitorus findFirstPage; bounded depth) + the reference it was reached by. */
-    private static Object[] firstPage(PdfReader rd, PdfObj v, PdfRef owner, int depth) {
+    /**
+     * First /Page of the /Pages tree (digitorus findFirstPage; depth ≤ 32, {@link Appearance.PageTreeBudget},
+     * {@link Appearance#checkKid}) + the reference it was reached by. Package-private for ParserHardeningTest.
+     */
+    static Object[] firstPage(PdfReader rd, PdfObj v, PdfRef owner, int depth, Appearance.PageTreeBudget budget) {
+        budget.enter();
         if (depth > 32) return null;
         PdfRef ref = v.ref() != null ? v.ref() : owner;
         if (ref == null) return null;
         PdfDict d = rd.resolve(v).dict();
         if (d == null) return null;
         String t = rd.get(d, "Type").name();
+        Appearance.checkKid(v, depth, t);
         if ("Page".equals(t)) return new Object[] {d, ref};
         if ("Pages".equals(t)) {
             PdfObj kids = rd.get(d, "Kids");
             if (!(kids instanceof PdfObj.Arr)) return null;
             for (PdfObj kid : ((PdfObj.Arr) kids).items()) {
-                Object[] p = firstPage(rd, kid, ref, depth + 1);
+                Object[] p = firstPage(rd, kid, ref, depth + 1, budget);
                 if (p != null) return p;
             }
         }
