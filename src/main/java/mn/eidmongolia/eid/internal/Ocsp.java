@@ -79,8 +79,9 @@ public final class Ocsp {
         Cert responder = null;
         if (basic.size() > 3 && basic.get(3).tag == Der.ctx(0)) {
             List<Der.Tlv> certs = basic.get(3).child(0).children();
+            // x/crypto/ocsp ParseResponseForCert: more than one embedded certificate → "bad number of certificates"
+            check(certs.size() <= 1, "OCSP response contains bad number of certificates");
             if (!certs.isEmpty()) responder = Cert.parse(certs.get(0).encoded());
-            for (int k = 1; k < certs.size(); k++) Cert.parse(certs.get(k).encoded());
         }
         if (responder != null) {
             check(responder.equals(issuer) || responder.signedByAllowingSha1(issuer), "OCSP responder not issued by the issuer");

@@ -788,6 +788,8 @@ final class Structure {
                     String typ;
                     try {
                         typ = r.get(hdr, "Type").name();
+                    } catch (PdfReader.WorkLimit x) {
+                        throw new Failure();
                     } catch (RuntimeException x) {
                         return; // the reader fails on it — not judged here (PDF_INVALID later)
                     }

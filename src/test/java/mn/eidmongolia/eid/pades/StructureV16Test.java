@@ -129,6 +129,24 @@ public class StructureV16Test {
      * dictionary, FlateDecode when [flate]); [compressed] = {id, container, index} rows of type 2.
      */
     private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed, String xrefExtra, boolean flate) {
+        return xrefStreamDoc(objs, compressed, xrefExtra, flate, false);
+    }
+
+    /** PNG Up (predictor 12) rows of [rowLen] bytes: each row = 2, then the byte-wise difference to the previous row. */
+    private static byte[] pngUp(byte[] rows, int rowLen) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        byte[] prev = new byte[rowLen];
+        for (int r = 0; r + rowLen <= rows.length; r += rowLen) {
+            o.write(2);
+            for (int i = 0; i < rowLen; i++) {
+                o.write((byte) (rows[r + i] - prev[i]));
+                prev[i] = rows[r + i];
+            }
+        }
+        return o.toByteArray();
+    }
+
+    private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed, String xrefExtra, boolean flate, boolean predictor) {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         o.writeBytes(latin1("%PDF-1.7\n"));
         int n = objs.size() + 2; // + object 0 + the xref stream
@@ -152,7 +170,8 @@ public class StructureV16Test {
                 rows.writeBytes(new byte[] {1, (byte) (v >>> 24), (byte) (v >>> 16), (byte) (v >>> 8), (byte) v, 0, 0});
             }
         }
-        byte[] r = flate ? deflate(rows.toByteArray()) : rows.toByteArray();
+        byte[] plain = predictor ? pngUp(rows.toByteArray(), 7) : rows.toByteArray();
+        byte[] r = flate ? deflate(plain) : plain;
         o.writeBytes(latin1(xid + " 0 obj\n<< /Type /XRef /Size " + n + " /W [1 4 2] /Root 1 0 R" + xrefExtra + (flate ? " /Filter /FlateDecode" : "")
             + " /Length " + r.length + " >>\nstream\n"));
         o.writeBytes(r);
@@ -183,7 +202,8 @@ public class StructureV16Test {
 
     @Test
     public void predictorRowNotAllocatedBeyondTheData() {
-        // /Colors (2^28 − 1) × 8 bits once gave a 268 435 455-int row (1 GiB) before the first row was read.
+        // /Colors (2^28 − 1) × 8 bits once gave a 268 435 455-int row (1 GiB) before the first row was read; /Colors is
+        // now ignored like the Go library (rows of 1 + /Columns).
         List<String> objs = new ArrayList<>();
         objs.add("<< /Type /Catalog >>");
         byte[] hostile = xrefStreamDoc(objs, new int[0][], " /DecodeParms << /Predictor 12 /Columns 1 /Colors 268435455 >>", true);
@@ -212,6 +232,105 @@ public class StructureV16Test {
         x.append("trailer\n<< /Size ").append(objs.size() + 1).append(" /Root 1 0 R >>\nstartxref\n").append(xref).append("\n%%EOF\n");
         o.writeBytes(latin1(x.toString()));
         return o.toByteArray();
+    }
+
+    @Test
+    public void predictorLikeGo() {
+        // Rows PNG-Up encoded for /Columns 7 (the /W row). /Colors 2 /BitsPerComponent 16 are ignored by the Go library
+        // and the validator's reader: this reader must resolve the same table (it used rows of 14 bytes before).
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog /Marker 42 >>");
+        objs.add("<< /Other 1 >>");
+        for (String extra : new String[] {" /DecodeParms << /Predictor 12 /Columns 7 >>",
+            " /DecodeParms << /Predictor 12 /Columns 7 /Colors 2 /BitsPerComponent 16 >>"}) {
+            byte[] doc = xrefStreamDoc(objs, new int[0][], extra, true, true);
+            assertTrue(extra, accepted(doc));
+            PdfReader r = PdfReader.open(doc);
+            assertEquals(extra, 42L, (long) r.get(r.obj(new PdfRef(1, 0)).dict(), "Marker").asLong());
+            assertEquals(extra, 1L, (long) r.get(r.obj(new PdfRef(2, 0)).dict(), "Other").asLong());
+        }
+        // Any predictor but 12 (Go panics): the xref stream does not read.
+        for (String p : new String[] {"1", "2", "10", "15"}) {
+            byte[] doc = xrefStreamDoc(objs, new int[0][], " /DecodeParms << /Predictor " + p + " /Columns 7 >>", true, true);
+            try {
+                PdfReader.open(doc);
+                fail("predictor " + p + " read");
+            } catch (PdfException expected) {
+                // ok
+            }
+        }
+    }
+
+    /** The 4 KiB boundary of an indirect /Length object — identical in validate.DssGuardTest.lengthBoundary. */
+    @Test
+    public void lengthBoundary() {
+        assertFalse("4096 bytes", unsafe("/Length 3 0 R", "%" + "x".repeat(4077) + "\n4"));
+        assertTrue("4097 bytes", unsafe("/Length 3 0 R", "%" + "x".repeat(4078) + "\n4"));
+    }
+
+    /** Five /Fl object streams of 55 MiB each (one member, "N 0 << /K 1 >>") and their members in the xref. */
+    private static byte[] flBombs() {
+        int k = 5;
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.writeBytes(latin1("%PDF-1.7\n"));
+        int n = 2 + 2 * k + 1; // 0, catalog, k containers, k members, xref
+        long[] off = new long[n];
+        off[1] = o.size();
+        o.writeBytes(latin1("1 0 obj\n<< /Type /Catalog >>\nendobj\n"));
+        for (int i = 0; i < k; i++) {
+            int id = 2 + i;
+            int member = 2 + k + i;
+            byte[] head = latin1(member + " 0 ");
+            byte[] data = new byte[55 << 20];
+            java.util.Arrays.fill(data, (byte) ' ');
+            System.arraycopy(head, 0, data, 0, head.length);
+            byte[] obj = latin1("<< /K 1 >>");
+            System.arraycopy(obj, 0, data, 16, obj.length);
+            byte[] z = deflate(data);
+            off[id] = o.size();
+            o.writeBytes(latin1(id + " 0 obj\n<< /Type /ObjStm /Filter /Fl /N 1 /First 16 /Length " + z.length + " >>\nstream\n"));
+            o.writeBytes(z);
+            o.writeBytes(latin1("\nendstream\nendobj\n"));
+        }
+        int xid = n - 1;
+        off[xid] = o.size();
+        ByteArrayOutputStream rows = new ByteArrayOutputStream();
+        for (int id = 0; id < n; id++) {
+            if (id == 0) {
+                rows.writeBytes(new byte[] {0, 0, 0, 0, 0, (byte) 0xff, (byte) 0xff});
+            } else if (id >= 2 + k && id < 2 + 2 * k) {
+                rows.writeBytes(new byte[] {2, 0, 0, 0, (byte) (id - k), 0, 0});
+            } else {
+                long v = off[id];
+                rows.writeBytes(new byte[] {1, (byte) (v >>> 24), (byte) (v >>> 16), (byte) (v >>> 8), (byte) v, 0, 0});
+            }
+        }
+        byte[] r = rows.toByteArray();
+        o.writeBytes(latin1(xid + " 0 obj\n<< /Type /XRef /Size " + n + " /W [1 4 2] /Root 1 0 R /Length " + r.length + " >>\nstream\n"));
+        o.writeBytes(r);
+        o.writeBytes(latin1("\nendstream\nendobj\nstartxref\n" + off[xid] + "\n%%EOF\n"));
+        return o.toByteArray();
+    }
+
+    @Test
+    public void workLimitPropagates() {
+        byte[] doc = flBombs();
+        // The stamp scan reads every object: it fails instead of skipping the later candidates.
+        try {
+            Precheck.docIdFromStamps(doc, java.util.Map.of(999, 1));
+            fail("docIdFromStamps skipped the work limit");
+        } catch (PdfReader.WorkLimit expected) {
+            // ok
+        }
+        // The verify-page scan: PDF_INVALID instead of "no docId".
+        try {
+            Precheck.docIdFromPage(doc);
+            fail("docIdFromPage skipped the work limit");
+        } catch (EidPadesException e) {
+            assertEquals("PDF_INVALID", e.code());
+        }
+        // The structure pre-check's header-id read: fail closed (a Java-stricter divergence from Go, documented).
+        assertFalse(accepted(doc));
     }
 
     @Test

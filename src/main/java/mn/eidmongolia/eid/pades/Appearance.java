@@ -554,6 +554,8 @@ final class Appearance {
                 long bw = g.box[2] - g.box[0];
                 long bh = g.box[3] - g.box[1];
                 sizes.add(g.rot == 90 || g.rot == 270 ? new long[] {bh, bw} : new long[] {bw, bh});
+            } catch (PdfReader.WorkLimit e) {
+                throw e;
             } catch (Exception e) {
                 sizes.add(null);
             }
@@ -576,6 +578,8 @@ final class Appearance {
         PdfObj annots;
         try {
             annots = rd.get(page, "Annots");
+        } catch (PdfReader.WorkLimit e) {
+            throw e;
         } catch (Exception e) {
             return false;
         }
@@ -593,6 +597,8 @@ final class Appearance {
                 if (act == null || !"URI".equals(rd.get(act, "S").name())) continue;
                 PdfObj uri = rd.get(act, "URI");
                 if (uri instanceof PdfObj.Str && Arrays.equals(((PdfObj.Str) uri).bytes(), want)) return true;
+            } catch (PdfReader.WorkLimit e) {
+                throw e;
             } catch (Exception e) {
                 return false;
             }

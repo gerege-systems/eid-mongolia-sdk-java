@@ -52,15 +52,16 @@ public final class CrlScope {
 
     /**
      * Extensions ::= SEQUENCE OF Extension, each read like Go x509 {@code parseExtension}: OID, an optional DER BOOLEAN
-     * (one byte, 0x00 or 0xff) and the OCTET STRING value. Throws {@link IllegalArgumentException} when malformed (Go:
-     * the CRL does not parse).
+     * (one byte, 0x00 or 0xff) and the OCTET STRING value, with cryptobyte's DER length rule (a non-minimal length fails).
+     * Throws {@link IllegalArgumentException} when malformed (Go: the CRL does not parse).
      */
     public static List<Ext> parseExtensions(Der.Tlv seq) {
         if (seq.tag != Der.SEQUENCE) throw new IllegalArgumentException("CRL extensions");
+        strict(seq.buf, seq.start, seq.end);
         List<Ext> out = new ArrayList<>();
-        for (Der.Tlv e : seq.children()) {
+        for (Der.Tlv e : strictChildren(seq)) {
             if (e.tag != Der.SEQUENCE) throw new IllegalArgumentException("CRL extension");
-            List<Der.Tlv> p = e.children();
+            List<Der.Tlv> p = strictChildren(e);
             if (p.isEmpty() || p.get(0).tag != Der.OID) throw new IllegalArgumentException("CRL extension id");
             int i = 1;
             boolean critical = false;
@@ -85,7 +86,7 @@ public final class CrlScope {
         int reason = 0;
         for (Ext e : entryExts) {
             if (!e.oid.equals(OID_ENTRY_REASON_CODE)) continue;
-            Der.Tlv t = Der.parse(e.value);
+            Der.Tlv t = strict(e.value, 0, e.value.length);
             // cryptobyte ReadASN1Enum: a minimal ENUMERATED that fits an int64 (Go int)
             if (t.tag != Der.ENUMERATED || t.length() == 0 || t.length() > 8 || !minimalInt(t)) {
                 throw new IllegalArgumentException("malformed reasonCode extension");

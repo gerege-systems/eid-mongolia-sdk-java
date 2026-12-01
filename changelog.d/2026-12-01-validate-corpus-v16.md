@@ -31,13 +31,20 @@
 - CA операторт: цагийн тэмдгийн байгууллагын (TSA) гэрчилгээг ашиглахаа болихдоо superseded (4) эсвэл
   cessationOfOperation (5) шалтгаанаар цуцал (RFC 3161 §4); keyCompromise, unspecified эсвэл шалтгаангүй цуцлалт нь тэр
   гэрчилгээний гаргасан бүх цагийн тэмдэгт итгэхгүй болгоно.
-- Java SDK-ийн өөрийн бэхжүүлэлт (Go-д байхгүй алдааны анги, дүгнэлт өөрчлөгдөхгүй):
-  - `PdfReader` predictor: `/Colors` × `/BitsPerComponent` × `/Columns`-ийг int халилтгүй тооцож, өгөгдөлд багтахгүй мөрөнд
-    санах ой хуваарилахгүй (өмнө нь xref stream-ийн `/Colors 268435455` нь 1 GiB-ийн массив → `OutOfMemoryError`, `validatePdf`
-    ба `prepare` хоёуланд).
-  - `PdfReader` нэг уншигчийн stream хуулах/задлах нийт ажил ≤ 256 MiB (`/Fl` товчлол бүтцийн шалгалтад тоологддоггүй байсан —
-    олон жижиг zlib bomb); `/Length`-гүй stream-ийн `endstream` хайлт индексээр (өмнө нь объект тутамд файлын төгсгөл хүртэл —
-    квадрат ажил `prepare`-ийн урьдчилсан уншилтад).
-- Хаана: `internal/{CrlScope,Ocsp}.java`, `pades/{Structure,PdfReader,PdfLexer,PdfObj,StreamGuard,Dss,Precheck,Ltv}.java`,
+- Java SDK-ийн өөрийн бэхжүүлэлт:
+  - `PdfReader`-ийн predictor-ийг Go-ийн сан ба validator-ийн уншигчтай яг ижил болгов: зөвхөн `/Predictor 12` (PNG Up,
+    1 + `/Columns` байтын мөр), `/Colors` / `/BitsPerComponent`-ийг үл тооно, бусад predictor → `PDF_INVALID` (Go panic).
+    Өмнө нь `/Colors 2` гэх мэт параметртэй xref stream-ээс `prepare` Go-оос өөр xref хүснэгт уншиж болдог байв, мөн
+    `/Colors 268435455` нь 1 GiB-ийн массив → `OutOfMemoryError` (`validatePdf`, `prepare`).
+  - `PdfReader` нэг уншигчийн stream хуулах/задлах нийт ажил ≤ 256 MiB (`/Fl` товчлол бүтцийн шалгалтад тоологддоггүй —
+    олон жижиг zlib bomb); хязгаарт хүрвэл үйлдэл бүхэлдээ `PDF_INVALID` (алгасах/үргэлжлүүлэх газар байхгүй).
+    **Go-оос хатуу (мэдэгдэж буй зөрүү):** энэ хязгаарыг `validatePdf`-ийн бүтцийн урьдчилсан шалгалт мөн ашигладаг тул
+    Go тайлан гаргах зарим баримтад (≥ 256 MiB задлах `/Fl` stream-үүд) Java `PDF_INVALID` буцаана.
+  - `/Length`-гүй stream-ийн `endstream` хайлт индексээр (өмнө нь объект тутамд файлын төгсгөл хүртэл — квадрат ажил
+    `prepare`-ийн урьдчилсан уншилтад); үр дүн өөрчлөгдөхгүй.
+  - OCSP хариунд нэгээс олон гэрчилгээ → хариуг ашиглахгүй (x/crypto/ocsp-тэй ижил); CRL-ийн өргөтгөлийг DER-ийн хатуу
+    уртын дүрмээр (Go cryptobyte) задална.
+- Хаана: `internal/{CrlScope,Ocsp}.java`, `pades/{Structure,PdfReader,PdfLexer,PdfObj,StreamGuard,Dss,Precheck,Ltv,Appearance,StampPlacement,EidPades}.java`,
   `pades/validate/{Revocation,Evaluate,DReader,Extract}.java`; README (en/mn/zh) хязгаарын хэсэг.
-- Шалгалт: тест `RevocationV16Test`, `DssGuardTest`, `StructureV16Test`; `ValidatePdfGoldenTest` 112 тохиолдол; PR CI.
+- Шалгалт: тест `RevocationV16Test`, `DssGuardTest`, `StructureV16Test` (WorkLimit-ийн тархалт, predictor-ийн Go-тэй ижил
+  байдал, 4 096 байтын хил хоёр уншигчид); `ValidatePdfGoldenTest` 112 тохиолдол; PR CI.

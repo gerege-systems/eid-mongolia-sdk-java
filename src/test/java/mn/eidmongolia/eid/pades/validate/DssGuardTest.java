@@ -61,4 +61,14 @@ public class DssGuardTest {
         assertTrue("indirect /Length, padded over 4 KiB", unsafe("/Length 3 0 R", "%" + "x".repeat(5000) + "\n4"));
         assertFalse("indirect /Length, padded under 4 KiB", unsafe("/Length 3 0 R", "%" + "x".repeat(3000) + "\n4"));
     }
+
+    /**
+     * The 4 KiB boundary, identical in pades.StreamGuard (StructureV16Test.lengthBoundary): `3 0 obj\n%<pad>\n4\nendobj`
+     * plus the byte after "endobj" is 19 + pad bytes — 4 096 is accepted, 4 097 is not (Go: Plain ≤ 4096).
+     */
+    @Test
+    public void lengthBoundary() {
+        assertFalse("4096 bytes", unsafe("/Length 3 0 R", "%" + "x".repeat(4077) + "\n4"));
+        assertTrue("4097 bytes", unsafe("/Length 3 0 R", "%" + "x".repeat(4078) + "\n4"));
+    }
 }

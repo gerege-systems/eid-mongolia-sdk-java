@@ -42,6 +42,8 @@ final class Dss {
                 PdfObj v;
                 try {
                     v = rd.resolve(e);
+                } catch (PdfReader.WorkLimit x) {
+                    throw x;
                 } catch (Exception x) {
                     v = null;
                 }

@@ -348,67 +348,32 @@ final class PdfReader {
         }
     }
 
-    /** Largest /Colors, /BitsPerComponent or /Columns value taken at face value (larger → the row cannot fit any data). */
-    private static final long MAX_PREDICTOR_PARAM = 1L << 31;
-
+    /**
+     * The FlateDecode predictor exactly as the Go library (gerege-systems/pdf applyFilter, pngUpReader) and this SDK's
+     * validator reader (DReader.applyFilter) apply it, so every reader resolves the same xref / object-stream bytes:
+     * /Predictor absent or null → none; /Predictor 12 → PNG Up over rows of 1 + /Columns bytes (/Colors and
+     * /BitsPerComponent ignored, as Go does), stopping at the first row whose tag is not 2; any other /Predictor (1 included)
+     * → PdfException (Go panics → PDF_INVALID). /Columns: a direct integer (else 0), 0…the data length (no allocation beyond
+     * the data; the structure pre-check caps it at 2^20, xref streams 64). Before corpus v16 this reader also applied
+     * /Colors, /BitsPerComponent and every PNG row type — another xref table than Go's for `/Colors 2`.
+     */
     private static byte[] unpredict(byte[] data, PdfDict p) {
-        Long pr = p.get("Predictor").asLong();
-        long predictor = pr == null ? 1 : pr;
-        if (predictor < 10) {
-            if (predictor == 1) return data;
-            throw new PdfException("unsupported predictor " + predictor);
+        PdfObj pr = p.get("Predictor");
+        if (pr.isNull()) return data;
+        if (!(pr instanceof PdfObj.Int) || ((PdfObj.Int) pr).v() != 12) throw new PdfException("unsupported predictor");
+        PdfObj cl = p.get("Columns");
+        long columns = cl instanceof PdfObj.Int ? ((PdfObj.Int) cl).v() : 0;
+        if (columns < 0 || columns > data.length) throw new PdfException("bad Columns");
+        int row = (int) (1 + columns);
+        byte[] hist = new byte[row];
+        int rows = data.length / row;
+        byte[] res = new byte[(int) (rows * columns)];
+        for (int r = 0; r < rows; r++) {
+            if (data[r * row] != 2) return Arrays.copyOf(res, (int) (r * columns));
+            for (int i = 0; i < row; i++) hist[i] = (byte) (hist[i] + data[r * row + i]);
+            System.arraycopy(hist, 1, res, (int) (r * columns), (int) columns);
         }
-        Long co = p.get("Colors").asLong();
-        Long bp = p.get("BitsPerComponent").asLong();
-        Long cl = p.get("Columns").asLong();
-        long colors = co == null ? 1 : co;
-        long bpc = bp == null ? 8 : bp;
-        long columns = cl == null ? 1 : cl;
-        // /Colors, /BitsPerComponent and /Columns are the document's: the row length is computed without int overflow
-        // and nothing is allocated for a row longer than the data (/Colors 2^27 once made `new int[2^27]` — 512 MiB —
-        // before the first row, an OutOfMemoryError; the structure pre-check caps only /Columns).
-        if (colors < 1 || bpc < 1 || columns < 1 || colors > MAX_PREDICTOR_PARAM || bpc > MAX_PREDICTOR_PARAM || columns > MAX_PREDICTOR_PARAM) {
-            throw new PdfException("bad predictor parameters");
-        }
-        double bits = (double) colors * bpc * columns;
-        if (bits / 8 >= data.length) return new byte[0]; // no complete row: the loop below reads nothing
-        int rowLen = (int) ((colors * bpc * columns + 7) / 8);
-        int bpp = (int) Math.min(rowLen, Math.max(1, colors * bpc / 8));
-        ByteArrayOutputStream out = new ByteArrayOutputStream(data.length);
-        int[] prev = new int[rowLen];
-        int i = 0;
-        while (i + 1 + rowLen <= data.length) {
-            int type = data[i] & 0xff;
-            int[] row = new int[rowLen];
-            for (int x = 0; x < rowLen; x++) row[x] = data[i + 1 + x] & 0xff;
-            for (int x = 0; x < rowLen; x++) {
-                int a = x >= bpp ? row[x - bpp] : 0;
-                int bb = prev[x];
-                int c = x >= bpp ? prev[x - bpp] : 0;
-                int add;
-                switch (type) {
-                    case 0: add = 0; break;
-                    case 1: add = a; break;
-                    case 2: add = bb; break;
-                    case 3: add = (a + bb) / 2; break;
-                    case 4: {
-                        int pp = a + bb - c;
-                        int pa = Math.abs(pp - a);
-                        int pb = Math.abs(pp - bb);
-                        int pc = Math.abs(pp - c);
-                        add = pa <= pb && pa <= pc ? a : pb <= pc ? bb : c;
-                        break;
-                    }
-                    default:
-                        throw new PdfException("bad PNG predictor row");
-                }
-                row[x] = (row[x] + add) & 0xff;
-            }
-            for (int v : row) out.write(v);
-            prev = row;
-            i += 1 + rowLen;
-        }
-        return out.toByteArray();
+        return res;
     }
 
     /** The object a reference points to; [PdfObj.NULL] when it does not exist (§7.3.10). */
@@ -477,6 +442,8 @@ final class PdfReader {
             try {
                 Long v = resolve(lenObj).asLong();
                 if (v != null) length = (int) (long) v;
+            } catch (WorkLimit e) {
+                throw e;
             } catch (Exception e) {
                 // fall back to scanning for endstream
             }

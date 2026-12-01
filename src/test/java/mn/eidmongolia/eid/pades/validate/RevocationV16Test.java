@@ -289,6 +289,78 @@ public class RevocationV16Test {
     }
 
     @Test
+    public void onlineAndDssTsaMerge() throws IOException {
+        Map<String, byte[]> http = new HashMap<>();
+        mn.eidmongolia.eid.pades.EidPadesTransport t = (method, url, ct, body) -> {
+            byte[] b = http.get(method + " " + url);
+            if (b == null) throw new IOException(url + ": HTTP 404");
+            return b;
+        };
+        Instant gen = T.plusSeconds(1);
+        // Online cessationOfOperation (benign) + DSS OCSP keyCompromise → merged keyCompromise: the timestamp is not trusted.
+        http.put("POST http://ocsp.pki.test/1", ocsp(leaf, "revoked", "20261014040003Z", 5));
+        Extract.RawDss keyCompromise = new Extract.RawDss(List.of(), List.of(ocsp(leaf, "revoked", "20261014040009Z", 1)), List.of());
+        Evaluate.CertStatus st = new Evaluate.OnlineStatus(new Fetch(t), new Evaluate.DssStatus(keyCompromise, NOW, new Evaluate.Memo()), NOW)
+            .certStatus(leaf, ca, gen);
+        assertTrue(st.revoked);
+        assertEquals(1, st.reason);
+        assertEquals("earliest time kept", Instant.parse("2026-10-14T04:00:03Z"), st.revokedAt);
+        assertFalse(Revocation.benignTsaRevocation(st.revokedAt, st.reason, gen));
+        // The reverse: online keyCompromise is final (the DSS is not consulted); a benign DSS entry cannot soften it.
+        http.put("POST http://ocsp.pki.test/1", ocsp(leaf, "revoked", "20261014040003Z", 1));
+        Extract.RawDss benign = new Extract.RawDss(List.of(), List.of(ocsp(leaf, "revoked", "20261014040002Z", 4)), List.of());
+        st = new Evaluate.OnlineStatus(new Fetch(t), new Evaluate.DssStatus(benign, NOW, new Evaluate.Memo()), NOW).certStatus(leaf, ca, gen);
+        assertEquals(1, st.reason);
+        assertEquals(Instant.parse("2026-10-14T04:00:03Z"), st.revokedAt);
+        assertFalse(Revocation.benignTsaRevocation(st.revokedAt, st.reason, gen));
+        // Online benign + DSS benign → benign, the earliest time: the timestamp stays trusted.
+        http.put("POST http://ocsp.pki.test/1", ocsp(leaf, "revoked", "20261014040005Z", 5));
+        st = new Evaluate.OnlineStatus(new Fetch(t), new Evaluate.DssStatus(benign, NOW, new Evaluate.Memo()), NOW).certStatus(leaf, ca, gen);
+        assertEquals(5, st.reason);
+        assertEquals(Instant.parse("2026-10-14T04:00:02Z"), st.revokedAt);
+        assertTrue(Revocation.benignTsaRevocation(st.revokedAt, st.reason, gen));
+    }
+
+    @Test
+    public void ocspWithTwoCertificatesRejected() {
+        java.security.KeyPair rk = V16Pki.ec();
+        Cert responder = V16Pki.cert("TEST ONLY responder", "TEST ONLY CA", rk, caKey.getPrivate(), 210, NB, "300101000000Z", V16Pki.leafKu(),
+            V16Pki.ekuOcspSigning(), V16Pki.ocspNoCheck());
+        byte[] one = V16Pki.ocsp(leaf, ca, "good", null, -1, "20261014030000Z", "20261021040000Z", "20261014030000Z", rk.getPrivate(), responder);
+        assertNotNull(Revocation.parseOcsp(one, leaf.serial, ca));
+        // the same response with the CA certificate appended to certs: x/crypto/ocsp rejects it
+        byte[] two = withSecondCert(one);
+        try {
+            Revocation.parseOcsp(two, leaf.serial, ca);
+            org.junit.Assert.fail("two embedded certificates accepted");
+        } catch (RuntimeException expected) {
+            // ok
+        }
+    }
+
+    /** [der] (an OCSPResponse whose BasicOCSPResponse has [0] certs) with [ca] appended to the certs. */
+    private static byte[] withSecondCert(byte[] der) {
+        Der.Tlv top = Der.parse(der);
+        Der.Tlv rb = top.child(1).child(0);
+        Der.Tlv basic = Der.parse(rb.child(1).value());
+        List<Der.Tlv> b = basic.children();
+        byte[] certs = Der.tlv(Der.ctx(0), Der.seq(b.get(3).child(0).child(0).encoded(), ca.raw));
+        byte[] nb = Der.seq(b.get(0).encoded(), b.get(1).encoded(), b.get(2).encoded(), certs);
+        return Der.seq(top.child(0).encoded(), Der.tlv(Der.ctx(0), Der.seq(rb.child(0).encoded(), Der.octets(nb))));
+    }
+
+    @Test
+    public void crlExtensionsNonMinimalLength() {
+        // An entry extension whose SEQUENCE length is in long form below 128 (82 00 0a): Go cryptobyte rejects the CRL.
+        byte[] ext = V16Pki.reasonCode(1);
+        byte[] longForm = Der.concat(new byte[] {0x30, (byte) 0x81, (byte) (ext.length - 2)}, java.util.Arrays.copyOfRange(ext, 2, ext.length));
+        byte[] good = crl(List.of(V16Pki.entry(100, THIS, ext)));
+        byte[] bad = crl(List.of(Der.seq(Der.integer(java.math.BigInteger.valueOf(100)), V16Pki.utc(THIS), Der.seq(longForm))));
+        assertNotNull(Revocation.parseCrl(good));
+        assertNull(Revocation.parseCrl(bad));
+    }
+
+    @Test
     public void extensionScopeWithoutExtensions() {
         // The writer side (Complete's LTV collection) shares the scope rule: internal CrlScope via pades.Crl.
         List<CrlScope.Ext> exts = new ArrayList<>();

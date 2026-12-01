@@ -237,6 +237,12 @@ public final class EidPades {
     }
 
     private static EidPadesException internal(Exception e) {
+        // A reader's stream work limit reached anywhere in an operation is PDF_INVALID (Go: pdfwork.LimitError).
+        if (e instanceof PdfReader.WorkLimit) {
+            EidPadesException w = new EidPadesException.PdfInvalid(e.getMessage());
+            w.initCause(e);
+            return w;
+        }
         EidPadesException x = new EidPadesException.Internal(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         x.initCause(e);
         return x;
