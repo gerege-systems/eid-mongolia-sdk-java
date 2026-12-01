@@ -2,6 +2,36 @@
 
 Бүх өөрчлөлт `changelog.d/`-ээр орж, release бүрд энд нэгтгэгдэнэ.
 
+## 0.3.2 — 2026-12-01
+
+Same artifact and coordinates. PDF hardening with the same rules and error code (`PDF_INVALID`) as the Go reference
+(v0.32.2) and the other SDKs: documents malformed in the ways below are now rejected; well-formed PDFs and documents
+produced by the CA behave as before. No public member removed; golden vectors unchanged.
+
+### Security
+
+- **Unbounded work on a malformed page tree:** the `/Pages` walks (`prepare`'s first / n-th page, `suggestPlacement`'s
+  page list, the default stamp page) were bounded only by depth (32) and the page limit, so a tree that lists a node as
+  its own kid, a cycle, or a subtree many times expanded to 2^32+ nodes and the call never returned. One walk now enters
+  at most 1 + 33 × 65 537 = 2 162 722 nodes; one more → `PDF_INVALID`. Nodes are not deduplicated, so every tree within
+  the bound gives the same pages as before. The verify-page scan reads at most 131 072 `/Annots` entries per call.
+- **Direct page-tree kids:** a `/Kids` element that is a direct `/Page` or `/Pages` dictionary instead of an indirect
+  reference (ISO 32000-1 §7.7.3.2) → `PDF_INVALID`; `/Kids` given as an indirect array still works, other direct kids
+  are skipped as before.
+- **Object-stream header vs xref disagreement:** readers that take the first matching header pair and readers that take
+  the pair at the xref index could read different objects. The structure check now rejects a header id that is
+  negative, ≥ 2^21 or outside long, a duplicated id, and an xref entry whose header pair is missing or carries another
+  object number. Encrypted documents stay `PDF_ENCRYPTED`.
+- **Xref stream free entries:** a free entry in a newer xref stream section (type 0, or type 1 at offset 0) now hides
+  the older section's entry (object is null), as in the Go reader; classic xref tables are unchanged.
+- **Stamp placement scan:** a content or form stream used many times on one page is inflated once per page scan; the
+  result is unchanged.
+
+### Release preparation
+
+- Version 0.3.2 (`build.gradle.kts` default; the tag sets it for JitPack and the release workflow); README (mn/en/zh)
+  install snippets and support-matrix heading.
+
 ## 0.3.1 — 2026-12-01
 
 Same artifact and coordinates. «My QR» verification (`EidQr.verify`, `EidClient.qr()`) now takes the same decision and
