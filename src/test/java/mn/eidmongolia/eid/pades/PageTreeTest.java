@@ -329,30 +329,27 @@ public class PageTreeTest {
         assertArrayEquals(latin1("old"), ((PdfObj.Str) PdfReader.open(latin1(s.toString())).obj(new PdfRef(2, 0))).bytes());
     }
 
-    /** A stream listed 100 000 times in /Contents is copied and inflated once per scan (1 MB of input, 0 bytes of output). */
-    @Test(timeout = 120_000)
+    /** A flate stream listed 1 000 times in /Contents is copied and inflated once per scan; every use is still charged. */
+    @Test
     public void repeatedContentStreamInflatedOnce() {
-        // zlib: 200 000 empty stored blocks + a final empty one, adler32(empty) = 1. Without the cache: ≈ 100 GB of input.
-        int blocks = 200_000;
-        byte[] z = new byte[2 + 5 * (blocks + 1) + 4];
-        z[0] = 0x78;
-        z[1] = 0x01;
-        for (int i = 0; i <= blocks; i++) {
-            int at = 2 + 5 * i;
-            z[at] = (byte) (i == blocks ? 1 : 0);
-            z[at + 3] = (byte) 0xFF;
-            z[at + 4] = (byte) 0xFF;
-        }
-        z[z.length - 1] = 1;
+        java.util.zip.Deflater d = new java.util.zip.Deflater();
+        d.setInput(latin1("0 0 m\n"));
+        d.finish();
+        byte[] buf = new byte[256];
+        byte[] z = Arrays.copyOf(buf, d.deflate(buf));
+        d.end();
         ByteArrayOutputStream stream = new ByteArrayOutputStream();
         stream.writeBytes(latin1("<< /Filter /FlateDecode /Length " + z.length + " >>\nstream\n"));
         stream.writeBytes(z);
         stream.writeBytes(latin1("\nendstream"));
         byte[] doc = fxPdf(Arrays.asList("<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R " + LETTER + " /Contents [" + refs(4, 100_000) + "] >>", stream.toByteArray()));
+            "<< /Type /Page /Parent 2 0 R " + LETTER + " /Contents [" + refs(4, 1000) + "] >>", stream.toByteArray()));
         Incremental inc = new Incremental(doc);
         Object[] p = Appearance.nthPage(inc.reader, inc.root().get("Pages"), inc.reader.trailer.get("Root").ref(), 1);
-        List<long[]> boxes = Occupancy.scan(inc.reader, (PdfDict) p[0], ((PdfRef) p[1]).id(), new long[] {0, 0, 61200, 79200});
-        assertTrue(boxes != null && boxes.isEmpty());
+        Occupancy.Scanner s = new Occupancy.Scanner(inc.reader, new long[] {0, 0, 61200, 79200});
+        Occupancy.Val pg = new Occupancy.Val(new PdfObj.Dict((PdfDict) p[0]), ((PdfRef) p[1]).id());
+        byte[] content = s.pageContent(s.key(pg, "Contents"));
+        assertEquals("joined content", 1000 * 6 + 999, content.length);
+        assertEquals("inflated once", 1, s.inflates);
     }
 }

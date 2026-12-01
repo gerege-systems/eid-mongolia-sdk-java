@@ -605,6 +605,8 @@ final class Occupancy {
          * result is unchanged.
          */
         private final Map<PdfObj.Stream, byte[]> inflated = new IdentityHashMap<>();
+        /** Flate streams inflated by this scan (tests). */
+        int inflates;
 
         Scanner(PdfReader rd, long[] page) {
             this.rd = rd;
@@ -677,6 +679,7 @@ final class Occupancy {
             byte[] out = flate ? inflated.get(s) : null;
             if (out == null) {
                 byte[] raw = Arrays.copyOfRange(rd.bytes, s.start(), s.end());
+                if (flate) inflates++;
                 out = flate ? inflate(raw, left) : raw;
                 if (flate) inflated.put(s, out);
             }
