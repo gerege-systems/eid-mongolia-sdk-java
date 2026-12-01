@@ -103,6 +103,107 @@ final class PdfLexer {
         return (String) w[0];
     }
 
+    /**
+     * Go `buffer.readToken` as an object-stream header reads it (`id, _ := readToken().(int64)`): a keyword / number is
+     * returned as its text; a delimiter token (`[` `]` `{` `}` `<<` `>>`), a string or a name is consumed and returned as
+     * "" (not an integer → 0). null = end of data, or a token Go's lexer rejects (a lone `)` or `>`, an unterminated or
+     * malformed string, a malformed `#` escape in a name), so the header cannot be read past it.
+     */
+    String headerToken() {
+        skipWhite();
+        if (pos >= b.length) return null;
+        int c = at(pos);
+        int next = pos + 1 < b.length ? at(pos + 1) : -1;
+        switch (c) {
+            case 0x5B:
+            case 0x5D:
+            case 0x7B:
+            case 0x7D:
+                pos++;
+                return "";
+            case 0x3C:
+            case 0x3E:
+                if (next == c) {
+                    pos += 2;
+                    return "";
+                }
+                if (c == 0x3E) return null;
+                pos++;
+                return skipHexString() ? "" : null;
+            case 0x28:
+                pos++;
+                return skipLiteralString() ? "" : null;
+            case 0x2F:
+                pos++;
+                return skipName() ? "" : null;
+            case 0x29:
+                return null;
+            default:
+                return word();
+        }
+    }
+
+    /** Go `readHexString` after `<`: digit pairs (whitespace anywhere) up to `>`; a non-hex byte or the end of data fails. */
+    private boolean skipHexString() {
+        while (true) {
+            int c = nextNonWhiteByte();
+            if (c < 0) return false;
+            if (c == 0x3E) return true;
+            int c2 = nextNonWhiteByte();
+            if (c2 < 0 || Text.hexVal(c) < 0 || Text.hexVal(c2) < 0) return false;
+        }
+    }
+
+    /** The next byte that is not whitespace (comments are not skipped), consumed; -1 at the end of data. */
+    private int nextNonWhiteByte() {
+        while (pos < b.length && isWhite(at(pos))) pos++;
+        if (pos >= b.length) return -1;
+        return at(pos++);
+    }
+
+    /**
+     * Go `readLiteralString` after `(`: balanced parentheses; `\` escapes n r b t f ( ) \ EOL and octal ≤ 255 (any other
+     * escape fails); the end of data fails.
+     */
+    private boolean skipLiteralString() {
+        int depth = 1;
+        while (pos < b.length) {
+            int c = at(pos++);
+            if (c == 0x28) {
+                depth++;
+            } else if (c == 0x29) {
+                if (--depth == 0) return true;
+            } else if (c == 0x5C) {
+                if (pos >= b.length) return false;
+                int e = at(pos++);
+                if (e == 0x6E || e == 0x72 || e == 0x62 || e == 0x74 || e == 0x66 || e == 0x28 || e == 0x29 || e == 0x5C || e == 0x0A) continue;
+                if (e == 0x0D) {
+                    if (pos < b.length && at(pos) == 0x0A) pos++;
+                } else if (e >= 0x30 && e <= 0x37) {
+                    int x = e - 0x30;
+                    for (int k = 0; k < 2 && pos < b.length && at(pos) >= 0x30 && at(pos) <= 0x37; k++) x = x * 8 + (at(pos++) - 0x30);
+                    if (x > 255) return false;
+                } else {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Go `readName` after `/`: regular bytes up to a delimiter or whitespace; `#` must be followed by two hex digits. */
+    private boolean skipName() {
+        while (pos < b.length && isRegular(at(pos))) {
+            if (at(pos) == 0x23) {
+                if (pos + 2 >= b.length || Text.hexVal(at(pos + 1)) < 0 || Text.hexVal(at(pos + 2)) < 0) return false;
+                pos += 3;
+            } else {
+                pos++;
+            }
+        }
+        return true;
+    }
+
     void expect(String keyword) {
         if (!keyword.equals(word())) throw new PdfException("expected " + keyword + " at " + pos);
     }

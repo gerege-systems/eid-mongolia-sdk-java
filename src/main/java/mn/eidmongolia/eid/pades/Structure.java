@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,6 +65,88 @@ final class Structure {
         }
         if (s.bigSize || s.sections > MAX_XREF_SECTIONS || s.xrefEntries > MAX_XREF_SIZE) throw new Failure();
         checkObjStmGraph(doc);
+        checkObjStmIds(doc);
+    }
+
+    /**
+     * Go `validate.checkObjStmIDs` (PRECHECKS #2b): Go's PDF library takes the FIRST object-stream header pair whose
+     * uint32 id matches the object number, this reader the pair at the xref index — a header could make Go's prepare sign
+     * another object than this SDK (and an index-based viewer) reads. For every object stream named by an xref entry,
+     * checked in the order of its first member's object number, fail-closed when an integer header id is &lt; 0, ≥ 2^21 or
+     * not a long, appears twice, or an xref entry (object n, index i) has no header pair i or pair i's id ≠ n. The header
+     * is read like the Go library ({@link PdfLexer#headerToken}, at most /N pairs — /N an integer, else 0); a container
+     * that cannot be read (not a /Type /ObjStm stream, undecodable, &gt; 32 MiB decoded) is skipped. An encrypted document
+     * (trailer /Encrypt) is skipped too: this reader does not decrypt (the Go library does and checks the plaintext), and
+     * every operation rejects it as PDF_ENCRYPTED by the same test.
+     */
+    static void checkObjStmIds(byte[] doc) throws Failure {
+        PdfReader r;
+        try {
+            r = PdfReader.open(doc);
+        } catch (Exception e) {
+            return;
+        }
+        if (!r.trailer.get("Encrypt").isNull()) return;
+        Map<Integer, List<int[]>> members = new LinkedHashMap<>();
+        for (int id : r.objectIds()) {
+            PdfReader.XrefEntry e = r.xref.get(id);
+            if (!e.compressed) continue;
+            members.computeIfAbsent(e.stream, k -> new ArrayList<>()).add(new int[] {id, e.index});
+        }
+        for (Map.Entry<Integer, List<int[]>> m : members.entrySet()) {
+            PdfReader.XrefEntry c = r.xref.get(m.getKey());
+            if (c == null || c.compressed || c.gen != 0) continue;
+            List<Integer> ids = objStmHeaderIds(r, m.getKey());
+            if (ids == null) continue;
+            for (int[] mi : m.getValue()) {
+                if (mi[1] < 0 || mi[1] >= ids.size() || ids.get(mi[1]) != mi[0]) throw new Failure();
+            }
+        }
+    }
+
+    /** The ids of object stream {@code stm}'s header pairs as Go's library reads them (non-integer → 0); null when unreadable. */
+    private static List<Integer> objStmHeaderIds(PdfReader r, int stm) throws Failure {
+        byte[] data;
+        long n;
+        try {
+            PdfObj s = r.obj(new PdfRef(stm, 0));
+            if (!(s instanceof PdfObj.Stream)) return null;
+            PdfDict sd = s.dict();
+            if (!"ObjStm".equals(r.get(sd, "Type").name())) return null;
+            PdfObj nObj = r.get(sd, "N");
+            n = nObj instanceof PdfObj.Int ? ((PdfObj.Int) nObj).v() : 0;
+            data = r.decodedStream(s);
+        } catch (Exception e) {
+            return null;
+        }
+        if (data.length > MAX_OBJSTM_BYTES) return null;
+        PdfLexer lx = new PdfLexer(data);
+        List<Integer> ids = new ArrayList<>();
+        Set<Long> seen = new HashSet<>();
+        for (long i = 0; i < n; i++) {
+            String tok = lx.headerToken();
+            if (tok == null) break;
+            int id = 0;
+            if (isIntegerToken(tok)) {
+                Long v = PdfLexer.toLong(tok);
+                if (v == null || v < 0 || v >= MAX_XREF_SIZE || !seen.add(v)) throw new Failure();
+                id = (int) (long) v;
+            }
+            if (lx.headerToken() == null) break; // end of data or a token the library rejects: this pair is never matched
+            ids.add(id);
+        }
+        return ids;
+    }
+
+    /** Go library `isInteger`: optional sign, one or more digits. */
+    private static boolean isIntegerToken(String s) {
+        int i = !s.isEmpty() && (s.charAt(0) == '+' || s.charAt(0) == '-') ? 1 : 0;
+        if (i == s.length()) return false;
+        for (int k = i; k < s.length(); k++) {
+            char c = s.charAt(k);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     /**

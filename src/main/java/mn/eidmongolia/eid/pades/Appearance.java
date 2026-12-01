@@ -106,6 +106,46 @@ final class Appearance {
     private static final int MAX_LINES = 2;
     private static final int MAX_DEPTH = 32;
 
+    /**
+     * Go `core.maxPageTreeNodes` / `walkPages` (APPEARANCE_SPEC §1): one /Pages tree walk enters at most
+     * 1 + 33 × 65 537 = 2 162 722 nodes — the root and every /Kids element, whatever its type, also past the depth limit;
+     * entering one more fails the walk ({@link PdfException}, PDF_INVALID). Depth ≤ 32 alone let a node listed as its own
+     * kid, a cycle or a subtree listed many times expand to 2^32+ nodes. A page is at depth ≤ 32, so a tree whose nodes all
+     * lead to pages has ≤ 33 × 65 537 nodes up to the page limit, whatever the fan-out. Nodes are not deduplicated (the
+     * same /Page listed twice is two pages); a walk that has reached its page limit or requested page enters no further
+     * node. {@link #visits()} — nodes entered so far (tests).
+     */
+    static final class PageTreeBudget {
+        static final int MAX_NODES = 1 + 33 * 65_537;
+        private int visits;
+
+        void enter() {
+            if (++visits > MAX_NODES) throw new PdfException("/Pages tree has more than " + MAX_NODES + " nodes");
+        }
+
+        int visits() {
+            return visits;
+        }
+    }
+
+    /**
+     * Go `walkPages`: a /Kids element (depth > 0) that is a direct (inline) dictionary of /Type /Page or /Pages →
+     * {@link PdfException} (PDF_INVALID; ISO 32000-1 §7.7.3.2 — a direct page has no object number of its own, so the
+     * widget's page revision would overwrite the object holding it). Other direct kids are skipped as before.
+     */
+    static void checkKid(PdfObj v, int depth, String type) {
+        if (depth > 0 && v.ref() == null && ("Page".equals(type) || "Pages".equals(type))) {
+            throw new PdfException("direct (inline) /" + type + " kid in /Kids");
+        }
+    }
+
+    /**
+     * Go `core.maxVerifyScanAnnots`: the most /Annots entries one verify-page scan reads over all pages (PLACEMENT_SPEC
+     * §1a); one more → {@link PdfException} (PDF_INVALID). Each page reads at most its first {@link #MAX_VERIFY_ANNOTS}.
+     */
+    static final int MAX_VERIFY_SCAN_ANNOTS = 1 << 17;
+    static final int MAX_VERIFY_ANNOTS = 10_000;
+
     /** Max width/height (14400 pt), h100. */
     static final int MAX_SIDE = 1440000;
 
@@ -404,19 +444,24 @@ final class Appearance {
         return new Geometry(box, rot);
     }
 
-    /** n-th (1-based) /Page of the /Pages tree in tree order (depth ≤ 32) + the reference it was reached by: {PdfDict, PdfRef}. */
+    /**
+     * n-th (1-based) /Page of the /Pages tree in tree order (depth ≤ 32, {@link PageTreeBudget}, {@link #checkKid}) + the
+     * reference it was reached by: {PdfDict, PdfRef}.
+     */
     static Object[] nthPage(PdfReader rd, PdfObj pages, PdfRef owner, int n0) {
         if (n0 < 1) return null;
         int[] n = {n0};
-        return walkNth(rd, pages, owner, 0, n);
+        return walkNth(rd, pages, owner, 0, n, new PageTreeBudget());
     }
 
-    private static Object[] walkNth(PdfReader rd, PdfObj v, PdfRef owner, int depth, int[] n) {
+    private static Object[] walkNth(PdfReader rd, PdfObj v, PdfRef owner, int depth, int[] n, PageTreeBudget budget) {
+        budget.enter();
         if (depth > MAX_DEPTH) return null;
         PdfRef ref = v.ref() != null ? v.ref() : owner;
         PdfDict d = rd.resolve(v).dict();
         if (d == null) return null;
         String t = rd.get(d, "Type").name();
+        checkKid(v, depth, t);
         if ("Page".equals(t)) {
             n[0]--;
             return n[0] == 0 && ref != null ? new Object[] {d, ref} : null;
@@ -425,7 +470,7 @@ final class Appearance {
             PdfObj kids = rd.get(d, "Kids");
             if (!(kids instanceof PdfObj.Arr)) return null;
             for (PdfObj kid : ((PdfObj.Arr) kids).items()) {
-                Object[] p = walkNth(rd, kid, ref, depth + 1, n);
+                Object[] p = walkNth(rd, kid, ref, depth + 1, n, budget);
                 if (p != null) return p;
                 if (n[0] <= 0) break;
             }
@@ -444,29 +489,37 @@ final class Appearance {
     }
 
     private static int lastContentPage(PdfReader rd, List<PdfDict> pages, String verifyUri) {
+        int[] scanned = {0};
         for (int i = pages.size() - 1; i >= 0; i--) {
-            if (verifyUri.isEmpty() || !isVerifyPage(rd, pages.get(i), verifyUri)) return i + 1;
+            if (verifyUri.isEmpty() || !isVerifyPage(rd, pages.get(i), verifyUri, scanned)) return i + 1;
         }
         return pages.size();
     }
 
-    /** Go `pageList`: the /Page dictionaries in /Pages tree order (depth ≤ 32, at most 65 537). */
-    private static List<PdfDict> pageList(PdfReader rd, PdfObj root) {
+    /** Go `pageList`: the /Page dictionaries in /Pages tree order (depth ≤ 32, at most 65 537, {@link PageTreeBudget}). */
+    static List<PdfDict> pageList(PdfReader rd, PdfObj root, PageTreeBudget budget) {
         List<PdfDict> pages = new ArrayList<>();
-        walkPages(rd, root, 0, pages);
+        walkPages(rd, root, 0, pages, budget);
         return pages;
     }
 
-    private static void walkPages(PdfReader rd, PdfObj v, int depth, List<PdfDict> pages) {
-        if (depth > MAX_DEPTH || pages.size() > (1 << 16)) return;
+    private static List<PdfDict> pageList(PdfReader rd, PdfObj root) {
+        return pageList(rd, root, new PageTreeBudget());
+    }
+
+    private static void walkPages(PdfReader rd, PdfObj v, int depth, List<PdfDict> pages, PageTreeBudget budget) {
+        if (pages.size() > (1 << 16)) return;
+        budget.enter();
+        if (depth > MAX_DEPTH) return;
         PdfDict d = rd.resolve(v).dict();
         if (d == null) return;
         String t = rd.get(d, "Type").name();
+        checkKid(v, depth, t);
         if ("Page".equals(t)) {
             pages.add(d);
         } else if ("Pages".equals(t)) {
             PdfObj kids = rd.get(d, "Kids");
-            if (kids instanceof PdfObj.Arr) for (PdfObj k : ((PdfObj.Arr) kids).items()) walkPages(rd, k, depth + 1, pages);
+            if (kids instanceof PdfObj.Arr) for (PdfObj k : ((PdfObj.Arr) kids).items()) walkPages(rd, k, depth + 1, pages, budget);
         }
     }
 
@@ -511,6 +564,14 @@ final class Appearance {
 
     /** Go `isVerifyPage`: /Annots (first 10 000) holds a /Link whose /A is `/S /URI` with /URI byte-equal to verifyUri. */
     static boolean isVerifyPage(PdfReader rd, PdfDict page, String verifyUri) {
+        return isVerifyPage(rd, page, verifyUri, new int[] {0});
+    }
+
+    /**
+     * {@link #isVerifyPage(PdfReader, PdfDict, String)} counting the entries it reads in {@code scanned[0]} (the whole
+     * scan's count, before each entry is read); past {@link #MAX_VERIFY_SCAN_ANNOTS} → {@link PdfException}, not swallowed.
+     */
+    static boolean isVerifyPage(PdfReader rd, PdfDict page, String verifyUri, int[] scanned) {
         byte[] want = verifyUri.getBytes(StandardCharsets.US_ASCII);
         PdfObj annots;
         try {
@@ -521,17 +582,20 @@ final class Appearance {
         if (!(annots instanceof PdfObj.Arr)) return false;
         List<PdfObj> items = ((PdfObj.Arr) annots).items();
         // Go reads the whole list under one recover(): an unreadable annotation ends the scan with false for the page.
-        try {
-            for (int i = 0; i < Math.min(items.size(), 10_000); i++) {
+        for (int i = 0; i < Math.min(items.size(), MAX_VERIFY_ANNOTS); i++) {
+            if (++scanned[0] > MAX_VERIFY_SCAN_ANNOTS) {
+                throw new PdfException("verify page scan reads more than " + MAX_VERIFY_SCAN_ANNOTS + " annotations");
+            }
+            try {
                 PdfDict a = rd.resolve(items.get(i)).dict();
                 if (a == null || !"Link".equals(rd.get(a, "Subtype").name())) continue;
                 PdfDict act = rd.get(a, "A").dict();
                 if (act == null || !"URI".equals(rd.get(act, "S").name())) continue;
                 PdfObj uri = rd.get(act, "URI");
                 if (uri instanceof PdfObj.Str && Arrays.equals(((PdfObj.Str) uri).bytes(), want)) return true;
+            } catch (Exception e) {
+                return false;
             }
-        } catch (Exception e) {
-            return false;
         }
         return false;
     }

@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.DataFormatException;
@@ -597,6 +598,15 @@ final class Occupancy {
         private int ops;
         final List<long[]> boxes = new ArrayList<>();
         private final Map<Integer, Font> fonts = new HashMap<>();
+        /**
+         * Inflated content / form streams (the reader returns one instance per object): a form drawn by many {@code Do}s,
+         * or one stream listed many times in /Contents, is copied and inflated once per scan — its compressed input can be
+         * far larger than its output (which is all MAX_BYTES charges). Every use still charges its decoded length, so the
+         * result is unchanged.
+         */
+        private final Map<PdfObj.Stream, byte[]> inflated = new IdentityHashMap<>();
+        /** Flate streams inflated by this scan (tests). */
+        int inflates;
 
         Scanner(PdfReader rd, long[] page) {
             this.rd = rd;
@@ -663,9 +673,16 @@ final class Occupancy {
                 throw new Unscannable("filter");
             }
             if (s.start() < 0 || s.end() > rd.bytes.length || s.start() > s.end()) throw new Unscannable("stream range");
-            byte[] raw = Arrays.copyOfRange(rd.bytes, s.start(), s.end());
             int left = MAX_BYTES - bytes;
-            byte[] out = flate ? inflate(raw, left) : raw;
+            // A cached decode had out.length ≤ the earlier left; inflating again with a smaller left gives out, or
+            // "content bytes" when out.length > left — the same result as below.
+            byte[] out = flate ? inflated.get(s) : null;
+            if (out == null) {
+                byte[] raw = Arrays.copyOfRange(rd.bytes, s.start(), s.end());
+                if (flate) inflates++;
+                out = flate ? inflate(raw, left) : raw;
+                if (flate) inflated.put(s, out);
+            }
             if (out.length > left) throw new Unscannable("content bytes");
             bytes += out.length;
             return out;

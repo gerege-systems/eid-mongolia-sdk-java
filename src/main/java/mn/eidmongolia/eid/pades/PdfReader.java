@@ -98,11 +98,14 @@ final class PdfReader {
         final PdfDict dict;
         final boolean isStream;
         final Map<Integer, XrefEntry> entries;
+        /** Xref stream: ids whose first row is free (type 0) or type 1 at offset 0 (Go: the slot is taken, reads as null). */
+        final Set<Integer> hidden;
 
-        Section(PdfDict dict, boolean isStream, Map<Integer, XrefEntry> entries) {
+        Section(PdfDict dict, boolean isStream, Map<Integer, XrefEntry> entries, Set<Integer> hidden) {
             this.dict = dict;
             this.isStream = isStream;
             this.entries = entries;
+            this.hidden = hidden;
         }
     }
 
@@ -114,6 +117,9 @@ final class PdfReader {
         Integer offset = sx;
         Section first = null;
         Map<Integer, XrefEntry> entries = new HashMap<>();
+        // Go reader: an xref-stream row of type 0 (free) or type 1 with offset 0 occupies its id — older sections cannot
+        // fill it and the object reads as null. A classic table's free entry does not.
+        Set<Integer> hidden = new HashSet<>();
         while (offset != null) {
             int off = offset;
             if (seen.contains(off)) break;
@@ -137,7 +143,10 @@ final class PdfReader {
                     }
                 }
             }
-            for (Map.Entry<Integer, XrefEntry> e : merged.entrySet()) entries.putIfAbsent(e.getKey(), e.getValue());
+            for (Map.Entry<Integer, XrefEntry> e : merged.entrySet()) {
+                if (!hidden.contains(e.getKey())) entries.putIfAbsent(e.getKey(), e.getValue());
+            }
+            hidden.addAll(sec.hidden);
             Long prev = sec.dict.get("Prev").asLong();
             offset = prev == null ? null : (int) (long) prev;
         }
@@ -210,7 +219,7 @@ final class PdfReader {
             }
             PdfObj tr = lx.parseObject();
             if (!(tr instanceof PdfObj.Dict)) throw new PdfException("bad trailer");
-            return new Section(((PdfObj.Dict) tr).d(), false, out);
+            return new Section(((PdfObj.Dict) tr).d(), false, out, Collections.emptySet());
         }
         PdfReader bare = new PdfReader(b, "", new PdfDict(), 0, false, Collections.emptyMap());
         PdfObj obj = bare.parseIndirect(off, null);
@@ -247,6 +256,7 @@ final class PdfReader {
         int rowLen = w.get(0) + w.get(1) + w.get(2);
         if (rowLen <= 0) throw new PdfException("bad xref stream /W");
         Map<Integer, XrefEntry> out = new HashMap<>();
+        Set<Integer> hidden = new HashSet<>();
         int[] p = {0};
         for (int pair = 0; pair < index.size(); pair += 2) {
             int start = index.get(pair);
@@ -261,15 +271,19 @@ final class PdfReader {
                 // over a small zlib bomb) would otherwise allocate one map entry per row.
                 if (id64 < 0 || id64 >= Structure.MAX_XREF_SIZE) continue;
                 int id = (int) id64;
-                if (out.containsKey(id)) continue;
-                if (type == 1) {
+                if (out.containsKey(id) || hidden.contains(id)) continue;
+                if (type == 0) {
+                    hidden.add(id);
+                } else if (type == 1) {
                     if (f2 > 0) out.put(id, XrefEntry.offset(f2, f3));
+                    else hidden.add(id);
                 } else if (type == 2) {
                     out.put(id, XrefEntry.inStream(f2, f3));
                 }
+                // Go leaves an unknown type empty: a later row or an older section may fill it.
             }
         }
-        return new Section(d, true, out);
+        return new Section(d, true, out, hidden);
     }
 
     private static int field(byte[] raw, int[] p, int n, int def) {
@@ -476,11 +490,18 @@ final class PdfReader {
             byte[] data = decodedStream(s);
             PdfLexer lx = new PdfLexer(data);
             List<int[]> offsets = new ArrayList<>();
+            // Go: `id, _ := readToken().(int64)` per pair — a non-integer (or out-of-range) token is 0, also a delimiter,
+            // string or name token (`headerToken`), and the header scan stops at the end of the data or at a token Go's
+            // lexer rejects. Structure.check (checkObjStmIds) has rejected any header whose pair at an xref index is
+            // missing or names another object.
             for (long k = 0; k < n; k++) {
-                Integer oid = PdfLexer.toInt(lx.word());
-                Integer o = PdfLexer.toInt(lx.word());
-                if (oid == null || o == null) throw new PdfException("bad object stream header");
-                offsets.add(new int[] {oid, o});
+                String w1 = lx.headerToken();
+                if (w1 == null) break;
+                String w2 = lx.headerToken();
+                if (w2 == null) break;
+                Integer oid = PdfLexer.toInt(w1);
+                Integer o = PdfLexer.toInt(w2);
+                offsets.add(new int[] {oid == null ? 0 : oid, o == null ? 0 : o});
             }
             entry = new ObjStm((int) (long) first, offsets, data);
             objStmCache.put(stm, entry);
