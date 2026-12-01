@@ -78,7 +78,7 @@ interface PdfObj {
     }
 }
 
-final class PdfException extends RuntimeException {
+class PdfException extends RuntimeException {
     PdfException(String msg) {
         super(msg);
     }
