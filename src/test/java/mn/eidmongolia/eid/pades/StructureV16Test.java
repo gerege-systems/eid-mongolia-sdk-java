@@ -1,0 +1,300 @@
+package mn.eidmongolia.eid.pades;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.Deflater;
+import org.junit.Test;
+
+/**
+ * Corpus-v16 rules of the structure pre-check and the writer-side reader (Go reference v0.33.0 nesting.go, objstm.go,
+ * pdfwork.StreamGuard) at and just past each bound, plus this SDK's own reader bounds (predictor row allocation, the
+ * endstream search, the per-reader stream work limit).
+ */
+public class StructureV16Test {
+    private static final long BOUND_MS = 5_000;
+
+    private static byte[] latin1(String s) {
+        return s.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    private static boolean accepted(byte[] doc) {
+        long t0 = System.nanoTime();
+        try {
+            Structure.check(doc);
+            return true;
+        } catch (Structure.Failure e) {
+            return false;
+        } finally {
+            assertTrue("time bound", (System.nanoTime() - t0) / 1_000_000 < BOUND_MS);
+        }
+    }
+
+    /** One stream object with dictionary entries [dict] (and 4 data bytes). */
+    private static byte[] streamDoc(String dict) {
+        return latin1("%PDF-1.7\n1 0 obj\n<< " + dict + " /Length 4 >>\nstream\nabcd\nendstream\nendobj\n%%EOF\n");
+    }
+
+    /** An xref-stream-typed object with [dict] (no data). */
+    private static byte[] xrefDoc(String dict) {
+        return latin1("%PDF-1.7\n1 0 obj\n<< /Type /XRef /Size 3 /W [1 2 1] " + dict + " /Length 0 >>\nstream\n\nendstream\nendobj\n%%EOF\n");
+    }
+
+    @Test
+    public void predictorColumnsEveryStream() {
+        assertTrue("Columns 2^20", accepted(streamDoc("/Type /XObject /DecodeParms << /Predictor 12 /Columns 1048576 >>")));
+        assertFalse("Columns 2^20 + 1", accepted(streamDoc("/Type /XObject /DecodeParms << /Predictor 12 /Columns 1048577 >>")));
+        assertFalse("Columns 0", accepted(streamDoc("/DecodeParms << /Columns 0 >>")));
+        assertFalse("Columns real", accepted(streamDoc("/DecodeParms << /Columns 5.0 >>")));
+        assertFalse("Columns name", accepted(streamDoc("/DecodeParms << /Columns /x >>")));
+        assertFalse("Columns out of int64", accepted(streamDoc("/DecodeParms << /Columns 99999999999999999999 >>")));
+        assertFalse("Columns in an array element", accepted(streamDoc("/DecodeParms [null << /Predictor 12 /Columns 1048577 >>]")));
+        assertFalse("Columns by reference", accepted(streamDoc("/DecodeParms << /Predictor 12 /Columns 5 0 R >>")));
+        assertFalse("Predictor by reference", accepted(streamDoc("/DecodeParms << /Predictor 5 0 R /Columns 4 >>")));
+        assertFalse("DecodeParms array element by reference", accepted(streamDoc("/DecodeParms [5 0 R]")));
+        assertTrue("other references in DecodeParms", accepted(streamDoc("/DecodeParms << /JBIG2Globals 5 0 R >>")));
+        assertTrue("a dictionary without a stream counts too (accepted value)", accepted(latin1("%PDF-1.7\n1 0 obj\n<< /DecodeParms << /Columns 7 >> >>\nendobj\n%%EOF\n")));
+        assertFalse("a dictionary without a stream counts too", accepted(latin1("%PDF-1.7\n1 0 obj\n<< /DecodeParms << /Columns -7 >> >>\nendobj\n%%EOF\n")));
+    }
+
+    @Test
+    public void predictorColumnsXrefStream() {
+        assertTrue("xref Columns 64", accepted(xrefDoc("/DecodeParms << /Predictor 12 /Columns 64 >>")));
+        assertFalse("xref Columns 65", accepted(xrefDoc("/DecodeParms << /Predictor 12 /Columns 65 >>")));
+        assertFalse("xref: any reference in DecodeParms", accepted(xrefDoc("/DecodeParms << /Predictor 12 /Columns 4 /Foo 5 0 R >>")));
+    }
+
+    /** An unfiltered object stream with [pairs] header pairs (all at offset 0). */
+    private static byte[] objStm(int pairs) {
+        StringBuilder h = new StringBuilder();
+        for (int i = 0; i < pairs; i++) h.append(i + 2).append(" 0 ");
+        String data = h + "1 ";
+        return latin1("%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N " + pairs + " /First " + h.length() + " >>\nstream\n" + data
+            + "\nendstream\nendobj\n%%EOF\n");
+    }
+
+    @Test
+    public void objectStreamPairReads() {
+        assertTrue("5 792 members (pairs² ≤ 2^25)", accepted(objStm(5792)));
+        assertFalse("5 793 members (pairs² > 2^25)", accepted(objStm(5793)));
+    }
+
+    private static byte[] deflate(byte[] b) {
+        Deflater d = new Deflater(9);
+        d.setInput(b);
+        d.finish();
+        ByteArrayOutputStream z = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        while (!d.finished()) z.write(buf, 0, d.deflate(buf));
+        d.end();
+        return z.toByteArray();
+    }
+
+    /** One FlateDecode object stream: [pairs] members all at the end of [gap] blank bytes; [length] adds a direct /Length. */
+    private static byte[] flateObjStm(int pairs, int gap, boolean length, int padding) {
+        StringBuilder h = new StringBuilder();
+        for (int i = 0; i < pairs; i++) h.append(i + 2).append(' ').append(gap).append(' ');
+        byte[] data = latin1(h + " ".repeat(gap) + "1 ");
+        byte[] z = deflate(data);
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.writeBytes(latin1("%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N " + pairs + " /First " + h.length()
+            + (length ? " /Length " + z.length : "") + " >>\nstream\n"));
+        o.writeBytes(z);
+        o.writeBytes(latin1("\nendstream\nendobj\n%" + "x".repeat(padding) + "\n%%EOF\n"));
+        return o.toByteArray();
+    }
+
+    @Test
+    public void objectStreamDecodeWork() {
+        // 1 000 members at the end of ~1 MB: Σ pairs × max(n, c) ≈ 1.01·10^9 ≤ 2^30 and pairs² = 10^6 hold. With a direct
+        // /Length the compressed length c is a few KiB → decode work ≈ 1.1·10^9 ≤ 2^33. Without one, c = the rest of the
+        // file (300 KB of comment padding) → posSum + 32 × ⌊posSum / n⌋ × c ≈ 1.06·10^10 > 2^33.
+        assertTrue("c = direct /Length", accepted(flateObjStm(1000, 1_000_000, true, 300_000)));
+        assertFalse("c = rest of the file", accepted(flateObjStm(1000, 1_000_000, false, 300_000)));
+    }
+
+    private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed) {
+        return xrefStreamDoc(objs, compressed, "", false);
+    }
+
+    /**
+     * A document with objects [objs] (object i+1 = objs[i]) and an xref stream (/W [1 4 2], [xrefExtra] added to its
+     * dictionary, FlateDecode when [flate]); [compressed] = {id, container, index} rows of type 2.
+     */
+    private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed, String xrefExtra, boolean flate) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.writeBytes(latin1("%PDF-1.7\n"));
+        int n = objs.size() + 2; // + object 0 + the xref stream
+        long[] off = new long[n];
+        for (int i = 0; i < objs.size(); i++) {
+            off[i + 1] = o.size();
+            o.writeBytes(latin1((i + 1) + " 0 obj\n" + objs.get(i) + "\nendobj\n"));
+        }
+        int xid = n - 1;
+        off[xid] = o.size();
+        ByteArrayOutputStream rows = new ByteArrayOutputStream();
+        for (int id = 0; id < n; id++) {
+            int[] c = null;
+            for (int[] x : compressed) if (x[0] == id) c = x;
+            if (id == 0) {
+                rows.writeBytes(new byte[] {0, 0, 0, 0, 0, (byte) 0xff, (byte) 0xff});
+            } else if (c != null) {
+                rows.writeBytes(new byte[] {2, 0, 0, 0, (byte) c[1], 0, (byte) c[2]});
+            } else {
+                long v = off[id];
+                rows.writeBytes(new byte[] {1, (byte) (v >>> 24), (byte) (v >>> 16), (byte) (v >>> 8), (byte) v, 0, 0});
+            }
+        }
+        byte[] r = flate ? deflate(rows.toByteArray()) : rows.toByteArray();
+        o.writeBytes(latin1(xid + " 0 obj\n<< /Type /XRef /Size " + n + " /W [1 4 2] /Root 1 0 R" + xrefExtra + (flate ? " /Filter /FlateDecode" : "")
+            + " /Length " + r.length + " >>\nstream\n"));
+        o.writeBytes(r);
+        o.writeBytes(latin1("\nendstream\nendobj\nstartxref\n" + off[xid] + "\n%%EOF\n"));
+        return o.toByteArray();
+    }
+
+    private static String objStmObj(String extra) {
+        String data = "3 0 << /K 1 >>";
+        return "<< /Type /ObjStm /N 1 /First 4" + extra + " /Length " + data.length() + " >>\nstream\n" + data + "\nendstream";
+    }
+
+    @Test
+    public void objectStreamExtends() {
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog >>");
+        objs.add(objStmObj(""));
+        objs.add("null"); // placeholder for object 3 (compressed)
+        objs.add(objStmObj(""));
+        int[][] c = {{3, 2, 0}};
+        // object 3 lives in object stream 2; a classic placeholder text stays in the file but the xref row is type 2
+        assertTrue("container without /Extends", accepted(xrefStreamDoc(objs, c)));
+        objs.set(1, objStmObj(" /Extends 4 0 R"));
+        assertFalse("container with /Extends", accepted(xrefStreamDoc(objs, c)));
+        objs.set(1, objStmObj(" /Extends null"));
+        assertFalse("container with /Extends null (present in the Go reader's map)", accepted(xrefStreamDoc(objs, c)));
+    }
+
+    @Test
+    public void predictorRowNotAllocatedBeyondTheData() {
+        // /Colors (2^28 − 1) × 8 bits once gave a 268 435 455-int row (1 GiB) before the first row was read.
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog >>");
+        byte[] hostile = xrefStreamDoc(objs, new int[0][], " /DecodeParms << /Predictor 12 /Columns 1 /Colors 268435455 >>", true);
+        long t0 = System.nanoTime();
+        try {
+            PdfReader.open(hostile);
+        } catch (PdfException e) {
+            // a rejected xref is fine; an OutOfMemoryError is not
+        }
+        assertTrue((System.nanoTime() - t0) / 1_000_000 < BOUND_MS);
+        accepted(hostile); // the pre-check (Go rule: /Columns ≤ 64) does not look at /Colors; its reader must not fail either
+    }
+
+    /** A classic-xref document whose object i+1 is objs[i]. */
+    static byte[] classicDoc(List<String> objs) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.writeBytes(latin1("%PDF-1.7\n"));
+        long[] off = new long[objs.size() + 1];
+        for (int i = 0; i < objs.size(); i++) {
+            off[i + 1] = o.size();
+            o.writeBytes(latin1((i + 1) + " 0 obj\n" + objs.get(i) + "\nendobj\n"));
+        }
+        long xref = o.size();
+        StringBuilder x = new StringBuilder("xref\n0 " + (objs.size() + 1) + "\n0000000000 65535 f \n");
+        for (int i = 1; i <= objs.size(); i++) x.append(String.format("%010d 00000 n \n", off[i]));
+        x.append("trailer\n<< /Size ").append(objs.size() + 1).append(" /Root 1 0 R >>\nstartxref\n").append(xref).append("\n%%EOF\n");
+        o.writeBytes(latin1(x.toString()));
+        return o.toByteArray();
+    }
+
+    @Test
+    public void endstreamSearchIsLinear() {
+        // 30 000 streams whose /Length is wrong and one "endstream" at the very end: every stream used to scan to it.
+        int n = 30_000;
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog >>");
+        for (int i = 0; i < n; i++) objs.add("<< /Length 0 >>\nstream\nxy");
+        objs.add("<< /Length 0 >>\nstream\nz\nendstream");
+        PdfReader r = PdfReader.open(classicDoc(objs));
+        long t0 = System.nanoTime();
+        int streams = 0;
+        for (int id : r.objectIds()) {
+            try {
+                if (r.obj(new PdfRef(id, 0)) instanceof PdfObj.Stream) streams++;
+            } catch (PdfException e) {
+                // not a stream
+            }
+        }
+        assertEquals(n + 1, streams);
+        assertTrue((System.nanoTime() - t0) / 1_000_000 < BOUND_MS);
+        // The result is the one the plain search gave: the data runs to the next "endstream".
+        PdfObj.Stream last = (PdfObj.Stream) r.obj(new PdfRef(n + 2, 0));
+        assertArrayEquals(latin1("z"), java.util.Arrays.copyOfRange(r.bytes, last.start(), last.end()));
+    }
+
+    @Test
+    public void readerStreamWorkLimit() {
+        // /Fl (the abbreviation) is decoded by this reader but not charged by the structure pre-check: five 60 MiB zlib
+        // bombs exceed the reader's 256 MiB stream work limit.
+        byte[] bomb = deflate(new byte[60 << 20]);
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        o.writeBytes(latin1("%PDF-1.7\n"));
+        int k = 5;
+        long[] off = new long[k + 2];
+        off[1] = o.size();
+        o.writeBytes(latin1("1 0 obj\n<< /Type /Catalog >>\nendobj\n"));
+        for (int i = 0; i < k; i++) {
+            off[i + 2] = o.size();
+            o.writeBytes(latin1((i + 2) + " 0 obj\n<< /Filter /Fl /Length " + bomb.length + " >>\nstream\n"));
+            o.writeBytes(bomb);
+            o.writeBytes(latin1("\nendstream\nendobj\n"));
+        }
+        long xref = o.size();
+        StringBuilder x = new StringBuilder("xref\n0 " + (k + 2) + "\n0000000000 65535 f \n");
+        for (int i = 1; i <= k + 1; i++) x.append(String.format("%010d 00000 n \n", off[i]));
+        x.append("trailer\n<< /Size ").append(k + 2).append(" /Root 1 0 R >>\nstartxref\n").append(xref).append("\n%%EOF\n");
+        o.writeBytes(latin1(x.toString()));
+        PdfReader r = PdfReader.open(o.toByteArray());
+        try {
+            for (int i = 0; i < k; i++) r.decodedStream(r.obj(new PdfRef(i + 2, 0)));
+            fail("the work limit was not reached");
+        } catch (PdfReader.WorkLimit e) {
+            // expected
+        }
+    }
+
+    private static boolean unsafe(String streamDict, String... more) {
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog >>");
+        objs.add("<< " + streamDict + " >>\nstream\nabcd\nendstream");
+        for (String m : more) objs.add(m);
+        PdfReader r = PdfReader.open(classicDoc(objs));
+        return new StreamGuard(r).unsafe(r.obj(new PdfRef(2, 0)));
+    }
+
+    @Test
+    public void streamGuard() {
+        assertFalse("plain", unsafe("/Length 4"));
+        assertFalse("Predictor 1", unsafe("/Length 4 /DecodeParms << /Predictor 1 >>"));
+        assertTrue("Predictor 12", unsafe("/Length 4 /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >>"));
+        assertTrue("Predictor null", unsafe("/Length 4 /DecodeParms << /Predictor null >>"));
+        assertTrue("Predictor 1.0", unsafe("/Length 4 /DecodeParms << /Predictor 1.0 >>"));
+        assertTrue("Predictor in an array element", unsafe("/Length 4 /DecodeParms [null << /Predictor 2 >>]"));
+        assertTrue("reference in /Filter", unsafe("/Length 4 /Filter [3 0 R]", "/FlateDecode"));
+        assertTrue("reference in /DecodeParms", unsafe("/Length 4 /DecodeParms << /JBIG2Globals 3 0 R >>", "<< >>"));
+        assertFalse("indirect /Length, small integer object", unsafe("/Length 3 0 R", "4"));
+        assertTrue("indirect /Length, not an integer", unsafe("/Length 3 0 R", "4.0"));
+        assertTrue("indirect /Length, a reference", unsafe("/Length 3 0 R", "4 0 R", "4"));
+        assertTrue("indirect /Length, missing object", unsafe("/Length 9 0 R"));
+        assertTrue("indirect /Length, padded over 4 KiB", unsafe("/Length 3 0 R", "%" + "x".repeat(5000) + "\n4"));
+        assertFalse("indirect /Length, padded under 4 KiB", unsafe("/Length 3 0 R", "%" + "x".repeat(3000) + "\n4"));
+        assertFalse("a non-stream", new StreamGuard(PdfReader.open(classicDoc(List.of("<< /Type /Catalog >>")))).unsafe(PdfObj.NULL));
+    }
+}

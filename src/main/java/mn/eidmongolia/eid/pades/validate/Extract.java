@@ -826,7 +826,9 @@ final class Extract {
         List<byte[]> out = new ArrayList<>();
         for (int i = 0; i < arr.len() && i < MAX_DSS_ITEMS; i++) {
             DReader.Value e = arr.index(i);
-            if (!e.kind().equals("stream")) continue;
+            // A stream the Go library may not read safely (Go pdfwork.StreamGuard, corpus v16) is skipped — absent
+            // evidence (revocation_unavailable / LTV incomplete), never PDF_INVALID.
+            if (!e.kind().equals("stream") || e.unsafeStream()) continue;
             if (!seen.add(e.data)) continue;
             byte[] b;
             try {

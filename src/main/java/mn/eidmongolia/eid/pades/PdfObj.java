@@ -90,10 +90,20 @@ record PdfRef(int id, int gen) {
 /** Names are kept one byte per char (Latin-1, `#xx` decoded); keys serialise sorted by byte (Go `sort.Strings`). */
 final class PdfDict {
     final LinkedHashMap<String, PdfObj> entries = new LinkedHashMap<>();
+    /**
+     * Keys whose (last) value was null: absent from [entries] (§7.3.7), but the Go reader keeps them in its map — the
+     * corpus-v16 rules that test a key's presence ({@link #has}: /Extends, /Predictor) see them.
+     */
+    final java.util.Set<String> nullKeys = new java.util.HashSet<>();
 
     PdfObj get(String key) {
         PdfObj v = entries.get(key);
         return v == null ? PdfObj.NULL : v;
+    }
+
+    /** The key is present in the Go reader's map (with a value or null). */
+    boolean has(String key) {
+        return entries.containsKey(key) || nullKeys.contains(key);
     }
 
     List<String> sortedKeys() {

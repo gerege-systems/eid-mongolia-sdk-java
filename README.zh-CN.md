@@ -109,7 +109,7 @@ prepare 中 `onBehalfOf`（NTRMN-…）为空。若 `medium` 为 null，则由 `
 
 | 代码 | 含义 |
 |---|---|
-| `PDF_INVALID` | PDF 无法解析；结构过深（嵌套 > 256）、ObjStm 循环、`/Extends` > 64、`/Size` > 2^21、xref 节 > 128、xref 流 `/W` / `/Index` / 行数 > 2^21、对象流工作量 > 1 GiB（PRECHECKS #2a/#2b） |
+| `PDF_INVALID` | PDF 无法解析；结构过深（嵌套 > 256）、ObjStm 循环、`/Extends` > 64、`/Size` > 2^21、xref 节 > 128、xref 流 `/W` / `/Index` / 行数 > 2^21、对象流工作量（对数² > 2^25、单次遍历 > 2^30、解码 > 2^33）、带 `/Extends` 的 ObjStm、预测器 `/Columns`（PRECHECKS #2a/#2b） |
 | `PDF_ENCRYPTED` | 已加密的 PDF |
 | `PDF_LOCKED` | DocMDP P=1——禁止修改 |
 | `PDF_TOO_LARGE` | 超过 9.75 MiB（输入）/ 10 MiB（输出） |
@@ -357,14 +357,24 @@ KU/EKU、RFC 3161 时间戳、签名之后的修订（shadow / 追加的修改 �
 吊销（DSS 中的 OCSP/CRL；`offline(false)` 时还有 AIA OCSP / CDP CRL）、LTV、`PAdES-BASELINE-B/T/LT`、`certificate_level`。
 选项：`roots`、`intermediates`、`issuers`、`time`、`offline`、`transport`（`EidPadesTransport`）。文档不会离开进程——网络上
 只有证书序列号（OCSP）。错误：`ValidatePdfException.code()` = `PDF_TOO_LARGE` / `PDF_INVALID` / `PDF_ENCRYPTED` /
-`PDF_NO_SIGNATURE` / `PDF_TOO_MANY_SIGNATURES` / `REQUEST_INVALID`。对恶意 PDF 有上限（与 Go / TS 相同，语料库 v14）：
+`PDF_NO_SIGNATURE` / `PDF_TOO_MANY_SIGNATURES` / `REQUEST_INVALID`。对恶意 PDF 有上限（与 Go 相同，语料库 v16）：
 10 MiB、16 个签名、嵌套 ≤ 256；xref 节 ≤ 128（`trailer` 字典 + `/Type /XRef` 字典），xref 流每个 `/W` 项 0…8 且行宽 > 0，
 `/Index` start + count ≤ 2^21，所有 xref 流的行数合计 ≤ 2^21，xref / 对象流只允许一个过滤器，解压后的 xref + 对象流合计
-≤ 32 MiB，对象流成员查找工作量（头部对数 × 解压长度）合计 ≤ 1 GiB——超出任一项即 `PDF_INVALID`；每个 CMS 或时间戳令牌
+≤ 32 MiB，对象流成员查找工作量：Σ 头部对数² ≤ 2^25（每个对象流 ≤ 5 792 个成员）、Σ 对数 × max(解压长度, 压缩长度) ≤ 2^30、
+解码工作量（到达每个成员需解码的字节 + 32 × 压缩字节）≤ 2^33；xref 引用的 `/Type /ObjStm` 流带 `/Extends`；任何流的
+`/DecodeParms` `/Columns` 不是 1…2^20 的直接整数（xref 流为 1…64），或 `/Predictor`、`/Columns`、`/DecodeParms` 数组元素
+为间接引用——超出任一项即 `PDF_INVALID`；每个 CMS 或时间戳令牌
 ≤ 32 个证书、RSA ≤ 8192 位、e ≤ 2^32−1、证书 / TSTInfo 序列号 ≤ 160 位（否则 `malformed_signature`）；DSS 解码合计
 ≤ 8 MiB（同一数组中重复引用的流只读一次）。**集成方可见的变化：** 超过 128 次增量更新或对象流成员极多的文档 →
 `PDF_INVALID`；后续签名完整性校验失败时，之前的签名为 `modified_after_signing`（后续可见印章的 `/Name` 不与其证书名称
-比较——语料库 v15；`signer_name` 取自证书，`claimed_name` 取自 `/Name`）；SignerInfo 使用 MD2/MD5/SHA-1 签名算法 → `weak_algorithm`。
+比较——语料库 v15；`signer_name` 取自证书，`claimed_name` 取自 `/Name`）；SignerInfo 使用 MD2/MD5/SHA-1 签名算法 → `weak_algorithm`。吊销（语料库 v16，Go v0.33.0）：CRL 只有在其范围覆盖该证书时
+才计入（RFC 5280 §6.3.3——签发者具有 `cRLSign`，Issuing Distribution Point 的用户 / CA / 属性范围及分发点名称，不支持
+间接 CRL，不含未知的关键扩展；增量 CRL 或仅限部分原因的 CRL 可显示 `revoked`，但绝不显示 `good`）；委托 OCSP 响应者必须
+由该证书的签发者签发，带 `id-kp-OCSPSigning` 和 `id-pkix-ocsp-nocheck`，并在 producedAt 时有效；TSA 证书与签名者证书
+一样按时间戳时间检查——在其之后以 affiliationChanged / superseded / cessationOfOperation 吊销时时间戳仍有效，其他吊销 →
+`timestamp_invalid`，无法确定 → `revocation_unavailable`；在线 OCSP 的 `unknown` 视为无应答（依次使用 CRL、DSS）；
+`/Length`、`/Filter` 或 `/DecodeParms` 指向对象流、`/Filter` / `/DecodeParms` 含间接引用、使用预测器，或间接 `/Length`
+对象超过 4 KiB 的 DSS 流不作为证据（`prepare` 中该印章不可读）。
 
 ### “使用 eID 登录”按钮后端（`mn.eidmongolia.eid.login`）
 

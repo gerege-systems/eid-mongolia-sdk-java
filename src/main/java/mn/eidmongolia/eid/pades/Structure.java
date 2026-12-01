@@ -20,8 +20,10 @@ import mn.eidmongolia.eid.internal.Text;
  * a reader may start an object (after the `obj` / `trailer` keywords, at every offset of a /Type /ObjStm header), a
  * read/inflate budget (32 MiB of inflated object + xref streams), top-level /Size > 2 097 152, > 128 xref sections,
  * xref-stream /W (0…8, row width > 0) and /Index (≤ 2^21) bounds, ≤ 2^21 xref-stream rows in total, one filter on an
- * xref stream, the object-stream lookup work budget, and the object-stream graph. One layer of defence — it does not
- * make untrusted PDF parsing safe on its own.
+ * xref stream, the object-stream lookup work bounds (corpus v16: Σ pairs² ≤ 2^25, weighted decode work ≤ 2^33, Σ pairs ×
+ * max(decoded, compressed) ≤ 2^30), predictor /Columns caps on every stream (corpus v16), and the object-stream graph
+ * (an xref-referenced /Type /ObjStm container with /Extends is rejected). One layer of defence — it does not make
+ * untrusted PDF parsing safe on its own.
  */
 final class Structure {
     static final class Failure extends Exception {
@@ -38,10 +40,21 @@ final class Structure {
     /** Go maxXrefSections: xref sections = dictionaries after `trailer` + top-level /Type /XRef dictionaries. */
     static final int MAX_XREF_SECTIONS = 128;
     /**
-     * Go maxObjStmWork: Σ (header pairs read × decompressed length) over all object streams. A reader that re-reads an
-     * object stream's header per member (Go's external reader) does that much work.
+     * Go maxObjStmWork (corpus v16): Σ over object streams of posSum + 32 × ⌊posSum / n⌋ × c — the bytes the Go reader
+     * decodes to reach each member (posSum = Σ min(First + offset, n)), compressed bytes weighted 32 (literal-heavy data
+     * decodes far slower per byte than long matches). n = decoded length, c = compressed length (0 when unfiltered).
      */
-    static final long MAX_OBJSTM_WORK = 1L << 30;
+    static final long MAX_OBJSTM_WORK = 1L << 33;
+    /** Go maxObjStmPairReads: Σ (header pairs read)² — header tokenisation; one object stream holds ≤ 5 792 members. */
+    static final long MAX_OBJSTM_PAIR_READS = 1L << 25;
+    /** Go objStmCompressedWeight. */
+    static final long OBJSTM_COMPRESSED_WEIGHT = 32;
+    /** Go maxObjStmPass: Σ pairs × max(n, c) — one pass over every member in the Go SDK's per-operation budget (v14's 2^30). */
+    static final long MAX_OBJSTM_PASS = 1L << 30;
+    /** Go maxPredictorColumns: an xref stream's /DecodeParms /Columns (a row is one xref row, ≤ 24 bytes). */
+    static final long MAX_PREDICTOR_COLUMNS = 64;
+    /** Go maxStreamColumns: any other stream's /DecodeParms /Columns (an image width; the reader allocates 1 + Columns). */
+    static final long MAX_STREAM_COLUMNS = 1L << 20;
 
     private Structure() {
     }
@@ -83,6 +96,8 @@ final class Structure {
         PdfReader r;
         try {
             r = PdfReader.open(doc);
+        } catch (PdfReader.WorkLimit e) {
+            throw new Failure(); // the reader's work limit is not "unreadable" (Go: LimitError → ErrStructure)
         } catch (Exception e) {
             return;
         }
@@ -116,6 +131,8 @@ final class Structure {
             PdfObj nObj = r.get(sd, "N");
             n = nObj instanceof PdfObj.Int ? ((PdfObj.Int) nObj).v() : 0;
             data = r.decodedStream(s);
+        } catch (PdfReader.WorkLimit e) {
+            throw new Failure(); // fail closed on the work limit (Go checkObjStmIDsWith, corpus v16)
         } catch (Exception e) {
             return null;
         }
@@ -320,6 +337,14 @@ final class Structure {
         int filters;
         boolean parms;
         boolean indirect;
+        // /DecodeParms predictor parameters (Go objStmInfo, corpus v16), checked for every top-level dictionary:
+        // parmsRef — any reference inside /DecodeParms (rejected on xref streams); parmsLibRef — a reference the reader
+        // resolves (a /DecodeParms array element, a parameter dictionary's /Predictor or /Columns); columnsBad — a
+        // /Columns that is not an integer ≥ 1; columnsMax — the largest integer /Columns.
+        boolean parmsRef;
+        boolean parmsLibRef;
+        boolean columnsBad;
+        long columnsMax;
         long first;
         long nCount;
         // xref stream (/Type /XRef): the integer /W and /Index values (last duplicate key wins), *Bad when an element is
@@ -347,6 +372,8 @@ final class Structure {
         long sections;
         long xrefEntries;
         long objStmWork;
+        long objStmPairReads;
+        long objStmPass;
 
         Scan(int budget, int inflateLeft) {
             this.budget = budget;
@@ -380,6 +407,9 @@ final class Structure {
                         stack.remove(stack.size() - 1);
                         if (stack.isEmpty()) {
                             if (trailer) sections++;
+                            // Any stream's (and dictionary's) /DecodeParms: /Columns a direct integer 1…2^20, no reference
+                            // the reader resolves — the reader may open a stream before looking at its /Type.
+                            if (info.parmsLibRef || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new Failure();
                             if (allowStream && !trailer && info.typ.equals("XRef")) xrefStm(info);
                             if (allowStream && (info.typ.equals("ObjStm") || info.typ.equals("XRef") || info.indirect)) objStm(b, end, l, info);
                             return;
@@ -438,6 +468,14 @@ final class Structure {
                                 Tok t3 = l.next();
                                 if (t3 == Tok.WORD && l.v.equals("R")) {
                                     if (stack.size() == 1 && stack.get(0).dict && HEADER_KEYS.contains(stack.get(0).key)) info.indirect = true;
+                                    int sn = stack.size();
+                                    if (sn >= 2 && stack.get(0).dict && stack.get(0).key.equals("DecodeParms")) {
+                                        info.parmsRef = true;
+                                        Frame lf = stack.get(sn - 1);
+                                        if (sn == 2 && !stack.get(1).dict || lf.dict && (lf.key.equals("Predictor") || lf.key.equals("Columns"))) {
+                                            info.parmsLibRef = true;
+                                        }
+                                    }
                                     // /Filter [6 0 R] — the reader resolves it and decodes (fail closed).
                                     if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter")) info.indirect = true;
                                     // a /W or /Index reference (the array or an element) — the reader does not resolve it
@@ -477,6 +515,13 @@ final class Structure {
         }
 
         private void noteScalar(List<Frame> stack, Info info, Tok tok, String v) {
+            int depth = stack.size();
+            if (depth >= 2 && stack.get(0).dict && stack.get(0).key.equals("DecodeParms") && stack.get(depth - 1).dict
+                && stack.get(depth - 1).key.equals("Columns")) {
+                // Go: strconv.ParseInt(val, 10, 64) on the token text; a non-word, a syntax / range error or < 1 is bad.
+                if (tok != Tok.WORD || !isInt(v) || parseInt64(v) < 1) info.columnsBad = true;
+                else info.columnsMax = Math.max(info.columnsMax, parseInt64(v));
+            }
             if (stack.size() == 1 && stack.get(0).dict) {
                 switch (stack.get(0).key) {
                     case "Type":
@@ -581,10 +626,23 @@ final class Structure {
             inflateLeft -= data.length;
         }
 
-        /** Go chargeObjStm: one object stream's member lookup work (pairs × data length) against MAX_OBJSTM_WORK. */
-        private void chargeObjStm(long pairs, long n) throws Failure {
-            if (pairs > 0 && n > 0 && pairs > (MAX_OBJSTM_WORK - objStmWork) / n) throw new Failure();
-            objStmWork += pairs * n;
+        /**
+         * Go chargeObjStm (corpus v16): one object stream's member lookup work — n decoded length, c compressed length
+         * (0 unless FlateDecode), posSum = Σ min(First + offset, n):
+         * tokenisation Σ pairs² ≤ {@link #MAX_OBJSTM_PAIR_READS}; one pass Σ pairs × max(n, c) ≤ {@link #MAX_OBJSTM_PASS};
+         * decoding Σ posSum + 32 × ⌊posSum / n⌋ × c ≤ {@link #MAX_OBJSTM_WORK}.
+         */
+        private void chargeObjStm(long pairs, long n, long posSum, long c) throws Failure {
+            if (pairs > 0 && pairs > (MAX_OBJSTM_PAIR_READS - objStmPairReads) / pairs) throw new Failure();
+            objStmPairReads += pairs * pairs;
+            long m = Math.max(n, c);
+            if (pairs > 0 && m > 0 && pairs > (MAX_OBJSTM_PASS - objStmPass) / m) throw new Failure();
+            objStmPass += pairs * m;
+            long w = 0;
+            // pairs ≤ 2^13 (above), posSum ≤ pairs × n, c ≤ len(doc): no overflow
+            if (n > 0) w = posSum + OBJSTM_COMPRESSED_WEIGHT * (posSum / n) * c;
+            if (w > MAX_OBJSTM_WORK - objStmWork) throw new Failure();
+            objStmWork += w;
         }
 
         /** The data after `stream` (FlateDecode ends on its own, whatever /Length says), objects at every header offset. */
@@ -597,38 +655,45 @@ final class Structure {
             if (p < end && b[p] == '\n') p++;
             p = Math.min(p, end);
             if (info.typ.equals("XRef")) {
+                // xref stream: no reference anywhere in /DecodeParms, /Columns ≤ 64 (one xref row)
+                if (info.parmsRef || info.columnsMax > MAX_PREDICTOR_COLUMNS) throw new Failure();
                 xrefData(b, p, end, info);
                 return;
             }
             if (info.filters == 0) {
                 // unfiltered — the data is the rest of the file; the work charge uses a direct /Length when present
-                long pairs = objStmData(b, p, end, info);
                 long n = end - p;
                 if (info.length >= 0) n = Math.min(n, info.length);
-                chargeObjStm(pairs, n);
+                long[] pr = objStmData(b, p, end, info, n);
+                chargeObjStm(pr[0], n, pr[1], 0);
                 return;
             }
             if (info.filters > 1) throw new Failure(); // chained filters are not replayed — fail closed
             if (!info.filter.equals("FlateDecode")) return; // the reader does not decode it
             if (info.parms) throw new Failure(); // predictor object streams are not replayed — fail closed
+            // c — the compressed length: a direct /Length (the reader decodes only that range), else the rest of the file
+            long c = end - p;
+            if (info.length >= 0) c = Math.min(c, info.length);
             byte[] data = inflatePrefix(b, p, end, inflateLeft);
             if (data == null) throw new Failure();
             inflateLeft -= data.length;
             budget -= data.length;
-            long pairs = objStmData(data, 0, data.length, info);
-            chargeObjStm(pairs, data.length);
+            long[] pr = objStmData(data, 0, data.length, info, data.length);
+            chargeObjStm(pr[0], data.length, pr[1], c);
         }
 
         /**
          * Go objStmData (2026-11-04): the offset is computed as the reader does — a non-integer token is 0, a negative
          * offset / /First is kept (int64 wrap); a position before the data → failure; beyond its end → skipped. Returns
-         * the pairs read (iterations whose first token is not EOF) for the work charge.
+         * {pairs read (iterations whose first token is not EOF), posSum = Σ min(First + offset, n) over offsets ≥ 0} for
+         * the work charge.
          */
-        private long objStmData(byte[] b, int base, int end, Info info) throws Failure {
+        private long[] objStmData(byte[] b, int base, int end, Info info, long n) throws Failure {
             Lex l = new Lex(b, end, base);
             boolean firstDone = false;
             long len = end - base;
             long pairs = 0;
+            long posSum = 0;
             for (long i = 0; i < info.nCount; i++) {
                 if (l.next() == Tok.EOF) break;
                 pairs++;
@@ -638,6 +703,7 @@ final class Structure {
                     if (v != null && INT_RE.matcher(l.v).matches()) off = v;
                 }
                 long at = info.first + off;
+                if (at >= 0) posSum += Math.min(at, n); // bytes the reader decodes to find this member
                 if (at < 0) throw new Failure();
                 if (at >= len || (at == info.first && firstDone)) continue;
                 firstDone = firstDone || at == info.first;
@@ -645,7 +711,7 @@ final class Structure {
                 obj(b, end, base + (int) at, false);
             }
             if (budget < 0) throw new Failure();
-            return pairs;
+            return new long[] {pairs, posSum};
         }
     }
 
@@ -679,12 +745,16 @@ final class Structure {
     /**
      * Go `checkObjStmGraph`: an object's container stream must not itself be in an object stream; the container's (and
      * its /Extends chain's) header must not reference objects inside object streams; /Extends must not cycle or exceed
-     * 64. A reader that cannot open or parse the document is not judged here (the caller reports PDF_INVALID).
+     * 64; an xref-referenced /Type /ObjStm container must not carry /Extends at all (corpus v16 — the Go reader re-scans
+     * the whole chain on every member lookup). A reader that cannot open or parse the document is not judged here (the
+     * caller reports PDF_INVALID).
      */
     private static void checkObjStmGraph(byte[] doc) throws Failure {
         PdfReader r;
         try {
             r = PdfReader.open(doc);
+        } catch (PdfReader.WorkLimit e) {
+            throw new Failure();
         } catch (Exception e) {
             return;
         }
@@ -712,6 +782,17 @@ final class Structure {
                     if (inStream(xr, ref)) bad[0] = true;
                 });
                 if (bad[0]) throw new Failure();
+                // Go: `p == c && ext.IsValid() && v.Key("Type").Name() == "ObjStm"` — /Extends present with any value;
+                // /Type read (resolved) only after the header references were checked.
+                if (p.id() == c && p.gen() == 0 && hdr.has("Extends")) {
+                    String typ;
+                    try {
+                        typ = r.get(hdr, "Type").name();
+                    } catch (RuntimeException x) {
+                        return; // the reader fails on it — not judged here (PDF_INVALID later)
+                    }
+                    if ("ObjStm".equals(typ)) throw new Failure();
+                }
                 PdfObj ext = hdr.get("Extends");
                 if (!(ext instanceof PdfObj.Ref)) break;
                 p = ((PdfObj.Ref) ext).r();

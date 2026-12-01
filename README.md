@@ -109,7 +109,7 @@ prepare-д `onBehalfOf` (NTRMN-…) хоосон. `medium` null бол `sessionI
 
 | Код | Утга |
 |---|---|
-| `PDF_INVALID` | PDF задрахгүй; бүтэц хэт гүн (давхарлалт > 256), ObjStm мөчлөг, `/Extends` > 64, `/Size` > 2^21, xref хэсэг > 128, xref stream-ийн `/W` / `/Index` / мөр > 2^21, object stream-ийн ажил > 1 GiB (PRECHECKS #2a/#2b) |
+| `PDF_INVALID` | PDF задрахгүй; бүтэц хэт гүн (давхарлалт > 256), ObjStm мөчлөг, `/Extends` > 64, `/Size` > 2^21, xref хэсэг > 128, xref stream-ийн `/W` / `/Index` / мөр > 2^21, object stream-ийн ажил (хос² > 2^25, дамжлага > 2^30, задлалт > 2^33), `/Extends`-тэй ObjStm, predictor-ийн `/Columns` (PRECHECKS #2a/#2b) |
 | `PDF_ENCRYPTED` | Шифрлэгдсэн PDF |
 | `PDF_LOCKED` | DocMDP P=1 — өөрчлөхийг хориглосон |
 | `PDF_TOO_LARGE` | 9.75 MiB (оролт) / 10 MiB (гаралт)-аас их |
@@ -363,16 +363,27 @@ signing-certificate-v2, үндэсний Root CA хүртэлх гинж (fail-c
 бол AIA OCSP / CDP CRL), LTV, `PAdES-BASELINE-B/T/LT`, `certificate_level`. Сонголт: `roots`, `intermediates`,
 `issuers`, `time`, `offline`, `transport` (`EidPadesTransport`). Баримт сүлжээгээр явахгүй — зөвхөн гэрчилгээний serial
 (OCSP). Алдаа: `ValidatePdfException.code()` = `PDF_TOO_LARGE` / `PDF_INVALID` / `PDF_ENCRYPTED` / `PDF_NO_SIGNATURE` /
-`PDF_TOO_MANY_SIGNATURES` / `REQUEST_INVALID`. Халдагчийн PDF-д хязгаартай (Go / TS-тэй ижил, corpus v14): 10 MiB, 16
+`PDF_TOO_MANY_SIGNATURES` / `REQUEST_INVALID`. Халдагчийн PDF-д хязгаартай (Go-той ижил, corpus v16): 10 MiB, 16
 гарын үсэг, давхарлалт ≤ 256; xref хэсэг ≤ 128 (`trailer` толь + `/Type /XRef` толь), xref stream-ийн `/W` бүр 0…8 ба мөрийн
 урт > 0, `/Index` start + count ≤ 2^21, бүх xref stream-ийн мөр ≤ 2^21, xref / object stream-д ганц шүүлтүүр, задалсан
-xref + object stream нийт ≤ 32 MiB, object stream-ийн гишүүн хайлтын ажил (толгойн хос × задалсан урт) нийт ≤ 1 GiB —
-эдгээрээс хэтэрвэл `PDF_INVALID`; CMS / цагийн тэмдгийн токенд ≤ 32 гэрчилгээ, RSA ≤ 8192 бит, e ≤ 2^32−1, гэрчилгээ /
+xref + object stream нийт ≤ 32 MiB, object stream-ийн гишүүн хайлтын ажил: Σ толгойн хос² ≤ 2^25 (нэг object stream-д ≤ 5 792
+гишүүн), Σ хос × max(задалсан, шахсан урт) ≤ 2^30, задлалтын ажил (гишүүн бүрд хүрэх задалсан байт + 32 × шахсан байт) ≤ 2^33;
+xref-ийн заасан `/Type /ObjStm` stream `/Extends`-тэй; ямар ч stream-ийн `/DecodeParms` `/Columns` шууд бүхэл 1…2^20 биш (xref
+stream-д 1…64), эсвэл `/Predictor`, `/Columns`, `/DecodeParms` массивын элемент лавлагаа — эдгээрээс хэтэрвэл `PDF_INVALID`; CMS / цагийн тэмдгийн токенд ≤ 32 гэрчилгээ, RSA ≤ 8192 бит, e ≤ 2^32−1, гэрчилгээ /
 TSTInfo serial ≤ 160 бит (эс бөгөөс `malformed_signature`); DSS-ийн задалсан нийт ≤ 8 MiB (нэг массив дахь давхар заалтыг
 нэг удаа уншина). **Интеграцид харагдах:** 128-аас олон incremental update эсвэл маш олон object stream гишүүнтэй баримт →
 `PDF_INVALID`; хожмын гарын үсэг бүрэн бүтэн биш бол өмнөх гарын үсгүүд `modified_after_signing` (хожмын харагдах
 тамганы `/Name`-ийг гэрчилгээний нэртэй харьцуулахгүй — corpus v15; `signer_name` гэрчилгээнээс, `claimed_name` `/Name`-ээс);
-SignerInfo-ийн MD2/MD5/SHA-1 алгоритм → `weak_algorithm`.
+SignerInfo-ийн MD2/MD5/SHA-1 алгоритм → `weak_algorithm`. Цуцлалт (corpus v16, Go v0.33.0): CRL нь хүрээ нь гэрчилгээг
+хамарсан үед л тооцогдоно (RFC 5280 §6.3.3 — олгогч `cRLSign`-тэй, Issuing Distribution Point-ийн user / CA / attribute хүрээ
+ба distribution point нэр, indirect CRL үгүй, үл мэдэх critical өргөтгөлгүй; delta эсвэл шалтгаанаар хязгаарласан CRL
+`revoked` харуулж болно, `good` хэзээ ч үгүй); delegated OCSP responder нь гэрчилгээний олгогчийн гаргасан,
+`id-kp-OCSPSigning` ба `id-pkix-ocsp-nocheck`-тэй, producedAt-д хүчинтэй байх ёстой; TSA-ийн гэрчилгээг гарын үсэг
+зурагчийнхтай адил цагийн тэмдгийн цагт шалгана — түүнээс хойш affiliationChanged / superseded / cessationOfOperation-оор
+цуцлагдсан бол цагийн тэмдэг хүчинтэй, бусад цуцлалт → `timestamp_invalid`, тогтоогдоогүй → `revocation_unavailable`;
+онлайн OCSP `unknown` = хариугүй (CRL, дараа нь DSS); `/Length`, `/Filter`, `/DecodeParms` нь object stream руу заасан,
+`/Filter` / `/DecodeParms`-д лавлагаатай, predictor-тэй, эсвэл 4 KiB-ээс том шууд бус `/Length` объекттой DSS stream нь
+нотолгоо биш (`prepare`-д тамганы дардас уншигдахгүй).
 
 ### «eID-ээр нэвтрэх» товчны backend (`mn.eidmongolia.eid.login`)
 

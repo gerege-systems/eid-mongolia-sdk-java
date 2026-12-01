@@ -278,6 +278,10 @@ final class Precheck {
         PdfObj.Stream ns = (PdfObj.Stream) n;
         // /Filter: absent or a DIRECT null only (an indirect one, even to null, is not "absent" — §6.3).
         if (!(ns.d().get("Filter") instanceof PdfObj.Null)) return new Object[] {null, end};
+        // Go v0.33.0: a stamp stream the Go reader may not read (StreamGuard — /Length or /DecodeParms into an object
+        // stream, a reference in /DecodeParms, a predictor, an oversized indirect /Length) is a read failure of this
+        // candidate, like an unreadable stream (PDF_INVALID). Other keys (/Resources …) do not matter.
+        if (new StreamGuard(r).unsafe(ns)) throw new PdfException("the stamp stream's header cannot be read safely");
         // Go Value.Reader: /Length (resolved; non-integer → 0) bytes from the stream start; /DecodeParms is resolved too.
         PdfObj len = strict(r, ns.d().get("Length"));
         strict(r, ns.d().get("DecodeParms"));

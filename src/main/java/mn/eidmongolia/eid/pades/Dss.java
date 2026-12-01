@@ -31,6 +31,7 @@ final class Dss {
         PdfDict old = oldObj instanceof PdfObj.Dict ? ((PdfObj.Dict) oldObj).d() : null;
         Map<String, String> known = new HashMap<>(); // sha256 hex of stream data → reference
         Map<String, List<String>> lists = new HashMap<>();
+        StreamGuard guard = new StreamGuard(rd);
         for (String key : KEYS) {
             if (old == null) continue;
             PdfObj a = rd.get(old, key);
@@ -44,11 +45,16 @@ final class Dss {
                 } catch (Exception x) {
                     v = null;
                 }
-                if (v instanceof PdfObj.Stream) {
+                // A stream the Go reader may not read (StreamGuard: header values in an object stream, references in
+                // /Filter or /DecodeParms, a predictor, an oversized indirect /Length): the old reference stays, its
+                // content is not recognised — an equal new item is written again (Go core.AppendDSS).
+                if (v instanceof PdfObj.Stream && !guard.unsafe(v)) {
                     try {
                         byte[] data = rd.decodedStream(v);
                         if (data.length > MAX_DSS_STREAM) data = Arrays.copyOf(data, MAX_DSS_STREAM);
                         known.put(Text.hex(Cms.sha256(data)), ref);
+                    } catch (PdfReader.WorkLimit x) {
+                        throw x;
                     } catch (Exception x) {
                         // not reusable
                     }

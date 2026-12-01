@@ -20,6 +20,18 @@ import mn.eidmongolia.eid.internal.Text;
  */
 final class PdfReader {
     /** Offset entry ([stream] < 0) or compressed entry (object [index] of object stream [stream]). */
+    /** This reader's work limit was exceeded ({@link #MAX_WORK}) — the operation fails (PDF_INVALID). */
+    static final class WorkLimit extends PdfException {
+        WorkLimit() {
+            super("PDF stream work limit exceeded");
+        }
+    }
+
+    private void charge(long n) {
+        work += n;
+        if (work > MAX_WORK) throw new WorkLimit();
+    }
+
     static final class XrefEntry {
         final boolean compressed;
         final int off;
@@ -71,6 +83,16 @@ final class PdfReader {
     private final Set<PdfRef> loading = new HashSet<>();
     private static final int MAX_LOADING = 64;
     private final Map<Integer, ObjStm> objStmCache = new HashMap<>();
+    /**
+     * Bytes this reader has copied out of streams or inflated ({@link #decodedStream}): at most {@link #MAX_WORK}, else
+     * {@link WorkLimit}. The structure pre-check caps the inflated size of FlateDecode object and xref streams (32 MiB), but
+     * not of other streams or of the /Fl abbreviation this reader also decodes — without a total, a document of many
+     * small zlib bombs could make one reader inflate (and the object-stream cache keep) 64 MiB per stream.
+     */
+    static final long MAX_WORK = 256L << 20;
+    private long work;
+    /** Positions of every "endstream" in [bytes], built on first use (a stream without a usable /Length). */
+    private int[] endstreams;
 
     private PdfReader(byte[] bytes, String version, PdfDict trailer, int startXref, boolean xrefIsStream, Map<Integer, XrefEntry> xref) {
         this.bytes = bytes;
@@ -120,12 +142,14 @@ final class PdfReader {
         // Go reader: an xref-stream row of type 0 (free) or type 1 with offset 0 occupies its id — older sections cannot
         // fill it and the object reads as null. A classic table's free entry does not.
         Set<Integer> hidden = new HashSet<>();
+        // One reader for every xref stream section: their decoding shares one work budget (MAX_WORK).
+        PdfReader bare = new PdfReader(data, "", new PdfDict(), 0, false, Collections.emptyMap());
         while (offset != null) {
             int off = offset;
             if (seen.contains(off)) break;
             if (seen.size() >= 512 || off < 0 || off >= data.length) throw new PdfException("bad xref offset");
             seen.add(off);
-            Section sec = readSection(data, off);
+            Section sec = readSection(data, off, bare);
             if (first == null) first = sec;
             Map<Integer, XrefEntry> merged = new HashMap<>(sec.entries);
             if (!sec.isStream) {
@@ -135,8 +159,10 @@ final class PdfReader {
                     if (!seen.contains(stm)) {
                         seen.add(stm);
                         try {
-                            Map<Integer, XrefEntry> extra = readSection(data, stm).entries;
+                            Map<Integer, XrefEntry> extra = readSection(data, stm, bare).entries;
                             for (Map.Entry<Integer, XrefEntry> e : extra.entrySet()) merged.putIfAbsent(e.getKey(), e.getValue());
+                        } catch (WorkLimit e) {
+                            throw e;
                         } catch (Exception e) {
                             // ignored, as digitorus
                         }
@@ -151,7 +177,9 @@ final class PdfReader {
             offset = prev == null ? null : (int) (long) prev;
         }
         if (first == null) throw new PdfException("no xref");
-        return new PdfReader(data, version, first.dict, sx, first.isStream, entries);
+        PdfReader r = new PdfReader(data, version, first.dict, sx, first.isStream, entries);
+        r.work = bare.work;
+        return r;
     }
 
     static String headerVersion(byte[] b) {
@@ -190,7 +218,7 @@ final class PdfReader {
         return true;
     }
 
-    private static Section readSection(byte[] b, int off) {
+    private static Section readSection(byte[] b, int off, PdfReader bare) {
         PdfLexer lx = new PdfLexer(b, off);
         lx.skipWhite();
         Object[] pw = lx.peekWord(lx.pos);
@@ -221,7 +249,6 @@ final class PdfReader {
             if (!(tr instanceof PdfObj.Dict)) throw new PdfException("bad trailer");
             return new Section(((PdfObj.Dict) tr).d(), false, out, Collections.emptySet());
         }
-        PdfReader bare = new PdfReader(b, "", new PdfDict(), 0, false, Collections.emptyMap());
         PdfObj obj = bare.parseIndirect(off, null);
         if (!(obj instanceof PdfObj.Stream) || !"XRef".equals(((PdfObj.Stream) obj).d().get("Type").name())) {
             throw new PdfException("xref stream expected");
@@ -321,9 +348,12 @@ final class PdfReader {
         }
     }
 
+    /** Largest /Colors, /BitsPerComponent or /Columns value taken at face value (larger → the row cannot fit any data). */
+    private static final long MAX_PREDICTOR_PARAM = 1L << 31;
+
     private static byte[] unpredict(byte[] data, PdfDict p) {
         Long pr = p.get("Predictor").asLong();
-        int predictor = pr == null ? 1 : (int) (long) pr;
+        long predictor = pr == null ? 1 : pr;
         if (predictor < 10) {
             if (predictor == 1) return data;
             throw new PdfException("unsupported predictor " + predictor);
@@ -331,12 +361,19 @@ final class PdfReader {
         Long co = p.get("Colors").asLong();
         Long bp = p.get("BitsPerComponent").asLong();
         Long cl = p.get("Columns").asLong();
-        int colors = co == null ? 1 : (int) (long) co;
-        int bpc = bp == null ? 8 : (int) (long) bp;
-        int columns = cl == null ? 1 : (int) (long) cl;
-        int bpp = Math.max(1, colors * bpc / 8);
-        int rowLen = (colors * bpc * columns + 7) / 8;
-        if (rowLen <= 0) throw new PdfException("bad predictor parameters");
+        long colors = co == null ? 1 : co;
+        long bpc = bp == null ? 8 : bp;
+        long columns = cl == null ? 1 : cl;
+        // /Colors, /BitsPerComponent and /Columns are the document's: the row length is computed without int overflow
+        // and nothing is allocated for a row longer than the data (/Colors 2^27 once made `new int[2^27]` — 512 MiB —
+        // before the first row, an OutOfMemoryError; the structure pre-check caps only /Columns).
+        if (colors < 1 || bpc < 1 || columns < 1 || colors > MAX_PREDICTOR_PARAM || bpc > MAX_PREDICTOR_PARAM || columns > MAX_PREDICTOR_PARAM) {
+            throw new PdfException("bad predictor parameters");
+        }
+        double bits = (double) colors * bpc * columns;
+        if (bits / 8 >= data.length) return new byte[0]; // no complete row: the loop below reads nothing
+        int rowLen = (int) ((colors * bpc * columns + 7) / 8);
+        int bpp = (int) Math.min(rowLen, Math.max(1, colors * bpc / 8));
         ByteArrayOutputStream out = new ByteArrayOutputStream(data.length);
         int[] prev = new int[rowLen];
         int i = 0;
@@ -447,12 +484,38 @@ final class PdfReader {
         if (length >= 0 && (long) start + length <= bytes.length && endstreamFollows(bytes, start + length)) {
             return new PdfObj.Stream(d, start, start + length);
         }
-        int r = indexOf(bytes, Text.latin1("endstream"), start);
+        int r = nextEndstream(start);
         if (r < 0) throw new PdfException("endstream not found");
         int e = r;
         if (e > start && bytes[e - 1] == 0x0A) e--;
         if (e > start && bytes[e - 1] == 0x0D) e--;
         return new PdfObj.Stream(d, start, e);
+    }
+
+    /**
+     * indexOf(bytes, "endstream", from) through an index built once per reader: every stream object without a usable
+     * /Length used to scan to the next "endstream" — a document of many such streams ahead of one final "endstream" was
+     * quadratic in its size (the signing pre-scan reads every object).
+     */
+    private int nextEndstream(int from) {
+        if (endstreams == null) {
+            byte[] key = Text.latin1("endstream");
+            int[] pos = new int[16];
+            int n = 0;
+            for (int i = indexOf(bytes, key, 0); i >= 0; i = indexOf(bytes, key, i + 1)) {
+                if (n == pos.length) pos = Arrays.copyOf(pos, n * 2);
+                pos[n++] = i;
+            }
+            endstreams = Arrays.copyOf(pos, n);
+        }
+        int lo = 0;
+        int hi = endstreams.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (endstreams[mid] < from) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < endstreams.length ? endstreams[lo] : -1;
     }
 
     /**
@@ -516,6 +579,7 @@ final class PdfReader {
     byte[] decodedStream(PdfObj s) {
         if (!(s instanceof PdfObj.Stream)) throw new PdfException("not a stream");
         PdfObj.Stream st = (PdfObj.Stream) s;
+        charge((long) st.end() - st.start());
         byte[] data = Arrays.copyOfRange(bytes, st.start(), st.end());
         PdfObj f = resolve(st.d().get("Filter"));
         List<PdfObj> filters;
@@ -532,6 +596,7 @@ final class PdfReader {
             String fn = filters.get(i).name();
             if (!"FlateDecode".equals(fn) && !"Fl".equals(fn)) throw new PdfException("unsupported filter " + fn);
             data = inflate(data);
+            charge(data.length);
             if (i < parms.size()) {
                 PdfDict pd = resolve(parms.get(i)).dict();
                 if (pd != null) data = unpredict(data, pd);

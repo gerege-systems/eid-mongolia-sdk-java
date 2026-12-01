@@ -13,6 +13,7 @@ import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import mn.eidmongolia.eid.internal.Asn1Time;
 import mn.eidmongolia.eid.internal.Cert;
+import mn.eidmongolia.eid.internal.CrlScope;
 import mn.eidmongolia.eid.internal.Der;
 import mn.eidmongolia.eid.internal.Ocsp;
 import mn.eidmongolia.eid.internal.Sig;
@@ -196,14 +197,15 @@ final class Ltv {
     }
 
     /**
-     * Go fetchOCSP: SHA-1 CertID request; signed by the issuer (or a delegated id-kp-OCSPSigning responder), CertID = this
+     * Go fetchOCSP: SHA-1 CertID request; signed by the issuer (or its delegated responder — {@link Ocsp#responderOk}:
+     * id-kp-OCSPSigning, id-pkix-ocsp-nocheck, valid at producedAt), CertID = this
      * certificate + issuer, revoked → [CertificateRevoked], good and fresh now, thisUpdate after [after] (when given).
      * Returns {der, Ocsp.Response}.
      */
     static Object[] fetchOcsp(Fetcher f, String url, Cert c, Cert issuer, Date now, Date after) throws IOException {
         byte[] der = f.post(url, "application/ocsp-request", Ocsp.request(c, issuer));
         Ocsp.Response resp = Ocsp.parseForCert(der, c, issuer);
-        if (!Ocsp.responderOk(resp, issuer)) throw new IOException("OCSP responder EKU is not OCSPSigning");
+        if (!Ocsp.responderOk(resp, issuer)) throw new IOException("OCSP responder is not the issuer's delegated responder");
         if (!Ocsp.certIdMatches(der, c, issuer)) throw new IOException("OCSP CertID is not this certificate's");
         if (resp.status == Ocsp.REVOKED) throw new CertificateRevoked(c.serialRef());
         if (resp.status != Ocsp.GOOD || !Revocation.freshAt(resp.thisUpdate, resp.nextUpdate, now, now)) {
@@ -232,7 +234,7 @@ final class Revocation {
     }
 }
 
-/** CRL (RFC 5280 §5.1) — Go `validate.CRLFor` / `CRLListed` / `crlCovers`. */
+/** CRL (RFC 5280 §5.1) — Go `validate.CRLScopeOf` / `CRLRevokedIn` / `crlCovers`. */
 final class Crl {
     private Crl() {
     }
@@ -246,9 +248,13 @@ final class Crl {
         final byte[] tbs;
         final String sigOid;
         final byte[] signature;
+        /** reasonCode per entry (absent → 0), each entry's extensions, the CRL's extensions (CRL scope). */
+        final List<Integer> reasons;
+        final List<List<CrlScope.Ext>> entryExtensions;
+        final List<CrlScope.Ext> extensions;
 
         Parsed(byte[] rawIssuer, byte[] authorityKeyId, Date thisUpdate, Date nextUpdate, List<BigInteger> revoked, byte[] tbs,
-               String sigOid, byte[] signature) {
+               String sigOid, byte[] signature, List<Integer> reasons, List<List<CrlScope.Ext>> entryExtensions, List<CrlScope.Ext> extensions) {
             this.rawIssuer = rawIssuer;
             this.authorityKeyId = authorityKeyId;
             this.thisUpdate = thisUpdate;
@@ -257,6 +263,9 @@ final class Crl {
             this.tbs = tbs;
             this.sigOid = sigOid;
             this.signature = signature;
+            this.reasons = reasons;
+            this.entryExtensions = entryExtensions;
+            this.extensions = extensions;
         }
     }
 
@@ -277,15 +286,23 @@ final class Crl {
             Date next = null;
             if (i < t.size() && (t.get(i).tag == Der.UTC_TIME || t.get(i).tag == Der.GENERALIZED_TIME)) next = Asn1Time.parse(t.get(i++));
             List<BigInteger> revoked = new ArrayList<>();
+            List<Integer> reasons = new ArrayList<>();
+            List<List<CrlScope.Ext>> entryExts = new ArrayList<>();
             if (i < t.size() && t.get(i).tag == Der.SEQUENCE) {
                 for (Der.Tlv e : t.get(i++).children()) {
-                    Der.Tlv s = e.child(0);
+                    List<Der.Tlv> ec = e.children();
+                    Der.Tlv s = ec.get(0);
                     Tsa.check(s.tag == Der.INTEGER, "CRL");
+                    List<CrlScope.Ext> ee = ec.size() > 2 && ec.get(2).tag == Der.SEQUENCE ? CrlScope.parseExtensions(ec.get(2)) : new ArrayList<>();
                     revoked.add(s.bigInt());
+                    reasons.add(CrlScope.reasonCode(ee));
+                    entryExts.add(ee);
                 }
             }
             byte[] aki = new byte[0];
+            List<CrlScope.Ext> exts = new ArrayList<>();
             if (i < t.size() && t.get(i).tag == Der.ctx(0)) {
+                exts = CrlScope.parseExtensions(t.get(i).child(0));
                 for (Der.Tlv ext : t.get(i).child(0).children()) {
                     List<Der.Tlv> p = ext.children();
                     if (!p.get(0).oid().equals(Cert.OID_AKI)) continue;
@@ -298,7 +315,7 @@ final class Crl {
                 }
             }
             return new Parsed(issuer.encoded(), aki, thisUpdate, next, revoked, list.get(0).encoded(), list.get(1).child(0).oid(),
-                Arrays.copyOfRange(bits.buf, bits.valueStart + 1, bits.end));
+                Arrays.copyOfRange(bits.buf, bits.valueStart + 1, bits.end), reasons, entryExts, exts);
         } catch (Exception e) {
             return null;
         }
@@ -312,11 +329,29 @@ final class Crl {
         return issuer.mayIssue(Cert.KU_CRL_SIGN) && Sig.verifyOid(crl.sigOid, issuer.publicKey(), crl.tbs, crl.signature);
     }
 
-    /** Go crlCovers: a CRL of [c]'s issuer with a nextUpdate, fresh now, [c] not listed (listed → [CertificateRevoked]). */
+    /**
+     * Go `validate.CRLScopeOf`: the issuer checks of {@link #isFor} (names, AKI, cRLSign, signature) and the extension
+     * scope ({@link CrlScope#extensionScope}) — {@link CrlScope#COMPLETE}, {@link CrlScope#PARTIAL} or out of scope.
+     */
+    static int scope(Parsed crl, Cert cert, Cert issuer) {
+        if (!Arrays.equals(crl.rawIssuer, cert.rawIssuer) || !Arrays.equals(crl.rawIssuer, issuer.rawSubject)) return CrlScope.OUT_OF_SCOPE;
+        byte[] ski = issuer.subjectKeyId();
+        if (crl.authorityKeyId.length > 0 && ski.length > 0 && !Arrays.equals(crl.authorityKeyId, ski)) return CrlScope.OUT_OF_SCOPE;
+        int sc = CrlScope.extensionScope(crl.extensions, crl.entryExtensions, cert);
+        if (sc == CrlScope.OUT_OF_SCOPE || !isFor(crl, cert, issuer)) return CrlScope.OUT_OF_SCOPE;
+        return sc;
+    }
+
+    /**
+     * Go crlCovers: a CRL of [c]'s issuer whose scope covers [c] completely, with a nextUpdate, fresh now, [c] not listed.
+     * [c] listed in a CRL of any scope but out (a delta / onlySomeReasons CRL too, removeFromCRL aside) →
+     * [CertificateRevoked].
+     */
     static boolean covers(byte[] der, Cert c, Cert issuer, Date now) throws CertificateRevoked {
         Parsed crl = parse(der);
-        if (crl == null || !isFor(crl, c, issuer)) return false;
-        for (BigInteger s : crl.revoked) if (s.equals(c.serial)) throw new CertificateRevoked(c.serialRef());
-        return crl.nextUpdate != null && Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, now, now);
+        if (crl == null) return false;
+        int sc = scope(crl, c, issuer);
+        if (CrlScope.revokedIndex(crl.revoked, crl.reasons, c.serial, sc) >= 0) throw new CertificateRevoked(c.serialRef());
+        return sc == CrlScope.COMPLETE && crl.nextUpdate != null && Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, now, now);
     }
 }

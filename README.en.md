@@ -109,7 +109,7 @@ and use `getMessage()` for logs only. `retryable()` — a transient TSA/LTV erro
 
 | Code | Meaning |
 |---|---|
-| `PDF_INVALID` | the PDF cannot be parsed; structure too deep (nesting > 256), an ObjStm cycle, `/Extends` > 64, `/Size` > 2^21, > 128 xref sections, xref-stream `/W` / `/Index` / rows > 2^21, object-stream work > 1 GiB (PRECHECKS #2a/#2b) |
+| `PDF_INVALID` | the PDF cannot be parsed; structure too deep (nesting > 256), an ObjStm cycle, `/Extends` > 64, `/Size` > 2^21, > 128 xref sections, xref-stream `/W` / `/Index` / rows > 2^21, object-stream work (pairs² > 2^25, pass > 2^30, decode > 2^33), an ObjStm with `/Extends`, predictor `/Columns` (PRECHECKS #2a/#2b) |
 | `PDF_ENCRYPTED` | an encrypted PDF |
 | `PDF_LOCKED` | DocMDP P=1 — modification is forbidden |
 | `PDF_TOO_LARGE` | larger than 9.75 MiB (input) / 10 MiB (output) |
@@ -366,16 +366,28 @@ appended changes → `modified_after_signing`; visible stamps per APPEARANCE_SPE
 `intermediates`, `issuers`, `time`, `offline`, `transport` (`EidPadesTransport`). The document never leaves the process —
 only certificate serials (OCSP). Errors: `ValidatePdfException.code()` = `PDF_TOO_LARGE` / `PDF_INVALID` /
 `PDF_ENCRYPTED` / `PDF_NO_SIGNATURE` / `PDF_TOO_MANY_SIGNATURES` / `REQUEST_INVALID`. Bounded for hostile PDFs (same as
-Go / TS, corpus v14): 10 MiB, 16 signatures, nesting ≤ 256; ≤ 128 xref sections (`trailer` dictionaries + `/Type /XRef`
+Go, corpus v16): 10 MiB, 16 signatures, nesting ≤ 256; ≤ 128 xref sections (`trailer` dictionaries + `/Type /XRef`
 dictionaries), each xref-stream `/W` entry 0…8 with a row width > 0, `/Index` start + count ≤ 2^21, ≤ 2^21 xref-stream rows
 in total, a single filter on xref / object streams, inflated xref + object streams ≤ 32 MiB together, object-stream member
-lookup work (header pairs × inflated length) ≤ 1 GiB in total — beyond any of these `PDF_INVALID`; ≤ 32 certificates per
+lookup work: Σ header pairs² ≤ 2^25 (≤ 5 792 members per object stream), Σ pairs × max(inflated, compressed length) ≤ 2^30,
+decode work (bytes decoded to reach each member + 32 × compressed bytes) ≤ 2^33; an xref-referenced `/Type /ObjStm` stream
+with `/Extends`; a `/DecodeParms` `/Columns` that is not a direct integer 1…2^20 (xref streams 1…64) or a reference in
+`/Predictor`, `/Columns` or a `/DecodeParms` array element, in any stream — beyond any of these `PDF_INVALID`; ≤ 32 certificates per
 CMS or timestamp token, RSA ≤ 8192 bits, e ≤ 2^32−1, certificate / TSTInfo serial ≤ 160 bits (else
 `malformed_signature`); DSS ≤ 8 MiB decoded in total (a stream referenced twice in one array is read once).
 **Integrator-visible:** a document with more than 128 incremental updates or very many object-stream members →
 `PDF_INVALID`; when a later signature fails integrity, the earlier signatures are `modified_after_signing` (a later
 visible stamp's `/Name` is not compared with its certificate name — corpus v15; `signer_name` comes from the certificate,
-`claimed_name` from `/Name`); an MD2/MD5/SHA-1 SignerInfo signature algorithm → `weak_algorithm`.
+`claimed_name` from `/Name`); an MD2/MD5/SHA-1 SignerInfo signature algorithm → `weak_algorithm`. Revocation (corpus
+v16, Go v0.33.0): a CRL counts only when its scope covers the certificate (RFC 5280 §6.3.3 — issuer with `cRLSign`, Issuing
+Distribution Point user / CA / attribute scopes and distribution-point names, no indirect CRLs, no unknown critical
+extension; a delta or reason-limited CRL can show `revoked`, never `good`); a delegated OCSP responder must be issued by the
+certificate's issuer and carry `id-kp-OCSPSigning` and `id-pkix-ocsp-nocheck`, valid at producedAt; the TSA certificate is
+checked like the signer's at the timestamp time — revoked after it with affiliationChanged / superseded /
+cessationOfOperation keeps the timestamp, any other revocation → `timestamp_invalid`, undetermined →
+`revocation_unavailable`; an online OCSP `unknown` is no answer (CRL, then the DSS); a DSS stream whose `/Length`,
+`/Filter` or `/DecodeParms` points into an object stream, holds a reference in `/Filter` / `/DecodeParms`, uses a predictor
+or has an indirect `/Length` object over 4 KiB is absent evidence (and an unreadable seal stamp for `prepare`).
 
 ### «Sign in with eID» button backend (`mn.eidmongolia.eid.login`)
 

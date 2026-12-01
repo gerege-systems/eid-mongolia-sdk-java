@@ -42,12 +42,15 @@ public final class Ocsp {
         public final Date thisUpdate;
         public final Date nextUpdate;
         public final Cert certificate;
+        /** producedAt (a GeneralizedTime, x/crypto/ocsp). */
+        public final Date producedAt;
 
-        Response(int status, Date thisUpdate, Date nextUpdate, Cert certificate) {
+        Response(int status, Date thisUpdate, Date nextUpdate, Cert certificate, Date producedAt) {
             this.status = status;
             this.thisUpdate = thisUpdate;
             this.nextUpdate = nextUpdate;
             this.certificate = certificate;
+            this.producedAt = producedAt;
         }
     }
 
@@ -87,7 +90,9 @@ public final class Ocsp {
         }
         List<Der.Tlv> rd = tbs.children();
         int i = rd.get(0).tag == Der.ctx(0) ? 1 : 0;
-        i += 2; // responderID, producedAt
+        i++; // responderID
+        check(rd.get(i).tag == Der.GENERALIZED_TIME, "OCSP producedAt");
+        Date producedAt = Asn1Time.parse(rd.get(i++));
         Der.Tlv single = null;
         for (Der.Tlv s : rd.get(i).children()) {
             if (s.child(0).child(3).bigInt().equals(c.serial)) {
@@ -107,7 +112,7 @@ public final class Ocsp {
                 break;
             }
         }
-        return new Response(status, thisUpdate, next, responder);
+        return new Response(status, thisUpdate, next, responder, producedAt);
     }
 
     private static final Map<String, String> HASHES = new HashMap<>();
@@ -153,9 +158,21 @@ public final class Ocsp {
         }
     }
 
-    /** Go responderOK: issuer itself, or a responder certificate with id-kp-OCSPSigning. */
+    private static final String OID_OCSP_NOCHECK = "1.3.6.1.5.5.7.48.1.5";
+
+    /**
+     * Go {@code validate.OCSPResponderOK} (RFC 6960 §4.2.2.2, Go reference v0.33.0): no embedded certificate, or the issuer
+     * itself (byte-equal, or the same subject + SPKI), signed the response; otherwise the embedded delegated responder
+     * must be issued by [issuer] (issuer name, CheckSignatureFrom), carry id-kp-OCSPSigning and id-pkix-ocsp-nocheck,
+     * and be valid at the response's producedAt.
+     */
     public static boolean responderOk(Response r, Cert issuer) {
-        return r.certificate == null || r.certificate.equals(issuer) || r.certificate.extKeyUsage().contains(Cert.OID_KP_OCSP_SIGNING);
+        Cert rc = r.certificate;
+        if (rc == null || sameCertKey(rc, issuer)) return true;
+        if (!rc.issuedBy(issuer) || !rc.extKeyUsage().contains(Cert.OID_KP_OCSP_SIGNING) || rc.extensionValue(OID_OCSP_NOCHECK) == null) {
+            return false;
+        }
+        return r.producedAt != null && rc.validAt(r.producedAt);
     }
 
     // ── x/crypto/ocsp ParseResponseForCert (the RP revocation checker, Go ocsp.go) ──

@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import mn.eidmongolia.eid.internal.Cert;
+import mn.eidmongolia.eid.internal.CrlScope;
 import mn.eidmongolia.eid.internal.Der;
 
 /**
@@ -91,6 +92,11 @@ final class Revocation {
         byte[] authorityKeyId = new byte[0];
         final List<BigInteger> revokedSerials = new ArrayList<>();
         final List<Instant> revokedTimes = new ArrayList<>();
+        /** CRLReason per entry (reasonCode; absent → 0 = unspecified). */
+        final List<Integer> revokedReasons = new ArrayList<>();
+        /** The CRL's extensions and each entry's extensions (CRL scope, Go x509 RevocationList). */
+        List<CrlScope.Ext> extensions = new ArrayList<>();
+        final List<List<CrlScope.Ext>> entryExtensions = new ArrayList<>();
     }
 
     private static boolean isTime(Asn1.Node n) {
@@ -120,12 +126,20 @@ final class Revocation {
                     BigInteger serial = Asn1.intValue(Asn1.expect(Asn1.at(p, 0), Asn1.INTEGER, "serial").value());
                     Asn1.Node t = Asn1.at(p, 1);
                     if (t == null) throw new Asn1.Error("entry time");
+                    // Entry extensions (Go x509: malformed → the CRL does not parse; reasonCode a minimal ENUMERATED).
+                    List<CrlScope.Ext> ee = new ArrayList<>();
+                    Asn1.Node ex = Asn1.at(p, 2);
+                    if (ex != null && ex.tag == Asn1.SEQUENCE) ee = CrlScope.parseExtensions(Der.parse(ex.raw()));
                     c.revokedSerials.add(serial);
                     c.revokedTimes.add(Asn1.preciseTime(t));
+                    c.revokedReasons.add(CrlScope.reasonCode(ee));
+                    c.entryExtensions.add(ee);
                 }
             }
             if (Asn1.at(f, i) != null && f.get(i).tag == 0xa0) {
-                for (Asn1.Node ext : Asn1.children(Asn1.expect(Asn1.children(f.get(i)).get(0), Asn1.SEQUENCE, "extensions"))) {
+                Asn1.Node exts = Asn1.expect(Asn1.children(f.get(i)).get(0), Asn1.SEQUENCE, "extensions");
+                c.extensions = CrlScope.parseExtensions(Der.parse(exts.raw()));
+                for (Asn1.Node ext : Asn1.children(exts)) {
                     List<Asn1.Node> e = Asn1.children(ext);
                     if (!Asn1.oid(Asn1.expect(Asn1.at(e, 0), Asn1.OID, "extnID")).equals(OID_AKI)) continue;
                     byte[] v = Asn1.expect(e.get(e.size() - 1), Asn1.OCTET_STRING, "extnValue").value();
@@ -176,18 +190,32 @@ final class Revocation {
         }
     }
 
-    /** Go validate.CRLFor. */
-    static boolean crlFor(Crl crl, Cert cert, Cert issuer) {
-        if (!Arrays.equals(crl.rawIssuer, cert.rawIssuer) || !Arrays.equals(crl.rawIssuer, issuer.rawSubject)) return false;
+    /**
+     * Go validate.CRLScopeOf (RFC 5280 §6.3.3, corpus v16): out of scope unless crl.issuer = cert.issuer =
+     * issuer.subject, AKI = the issuer's SKI (when both present), the issuer may sign CRLs (CheckSignatureFrom: cA,
+     * keyUsage cRLSign when present — Go's own KeyUsage test is the same rule) and signed the CRL; the extensions decide
+     * complete / partial / out ({@link CrlScope#extensionScope}).
+     */
+    static int crlScope(Crl crl, Cert cert, Cert issuer) {
+        if (!Arrays.equals(crl.rawIssuer, cert.rawIssuer) || !Arrays.equals(crl.rawIssuer, issuer.rawSubject)) return CrlScope.OUT_OF_SCOPE;
         byte[] ski = subjectKeyId(issuer);
-        if (crl.authorityKeyId.length > 0 && ski.length > 0 && !Arrays.equals(crl.authorityKeyId, ski)) return false;
-        return crlSignedBy(crl, issuer);
+        if (crl.authorityKeyId.length > 0 && ski.length > 0 && !Arrays.equals(crl.authorityKeyId, ski)) return CrlScope.OUT_OF_SCOPE;
+        int scope = CrlScope.extensionScope(crl.extensions, crl.entryExtensions, cert);
+        if (scope == CrlScope.OUT_OF_SCOPE || !crlSignedBy(crl, issuer)) return CrlScope.OUT_OF_SCOPE;
+        return scope;
     }
 
-    /** Go validate.CRLListed: the revocation time, or null. */
-    static Instant crlListed(Crl crl, Cert cert) {
-        for (int i = 0; i < crl.revokedSerials.size(); i++) if (crl.revokedSerials.get(i).equals(cert.serial)) return crl.revokedTimes.get(i);
-        return null;
+    /** Go validate.CRLRevokedIn: the index of [cert]'s revocation entry in a CRL of [scope], or -1. */
+    static int crlRevokedIn(Crl crl, Cert cert, int scope) {
+        return CrlScope.revokedIndex(crl.revokedSerials, crl.revokedReasons, cert.serial, scope);
+    }
+
+    /**
+     * Go validate.BenignTSARevocation: a timestamp stays trusted when its TSA certificate was revoked strictly after
+     * genTime with reason affiliationChanged, superseded or cessationOfOperation (RFC 3161 §4, ETSI EN 319 102-1).
+     */
+    static boolean benignTsaRevocation(Instant revokedAt, int reason, Instant genTime) {
+        return after(revokedAt, genTime) && CrlScope.benignReason(reason);
     }
 
     // ── OCSP ──
@@ -199,6 +227,10 @@ final class Revocation {
         /** ZERO = absent. */
         Instant nextUpdate = Asn1.ZERO;
         Instant revokedAt;
+        /** OCSP revocationReason ([0] EXPLICIT ENUMERATED; absent → 0 = unspecified). */
+        int reason;
+        /** producedAt (x/crypto/ocsp: a GeneralizedTime, else the response does not parse). */
+        Instant producedAt = Asn1.ZERO;
         Cert certificate;
     }
 
@@ -236,7 +268,7 @@ final class Revocation {
         if (Asn1.at(tf, 0) != null && tf.get(0).tag == 0xa0) i++;
         Asn1.Node rid = Asn1.at(tf, i++);
         if (rid == null || (rid.tag != 0xa1 && rid.tag != 0xa2)) throw new OcspError("invalid responder id tag");
-        i++; // producedAt
+        Asn1.Node produced = Asn1.at(tf, i++);
         List<Asn1.Node> responses = Asn1.children(Asn1.expect(Asn1.at(tf, i), Asn1.SEQUENCE, "responses"));
         List<Asn1.Node> single = null;
         if (serial != null) {
@@ -276,7 +308,36 @@ final class Revocation {
         OcspResp out = new OcspResp();
         out.status = s.tag == 0x80 ? "good" : s.tag == 0xa1 ? "revoked" : s.tag == 0x82 ? "unknown" : null;
         if (out.status == null) throw new OcspError("OCSP certStatus");
-        if (out.status.equals("revoked")) out.revokedAt = Asn1.preciseTime(Asn1.expect(Asn1.at(Asn1.children(s), 0), Asn1.GENERALIZED_TIME, "revocationTime"));
+        if (out.status.equals("revoked")) {
+            List<Asn1.Node> ri = Asn1.children(s);
+            out.revokedAt = Asn1.preciseTime(Asn1.expect(Asn1.at(ri, 0), Asn1.GENERALIZED_TIME, "revocationTime"));
+            // x/crypto/ocsp revokedInfo.Reason `asn1:"explicit,tag:0,optional"`: [0] { ENUMERATED }.
+            // An element with another tag is not the optional field (encoding/asn1); a present one must be a minimally
+            // encoded 32-bit ENUMERATED (parseInt32).
+            Asn1.Node rr = Asn1.at(ri, 1);
+            if (rr != null && rr.tag == 0xa0) {
+                List<Asn1.Node> e = Asn1.children(rr);
+                if (e.size() != 1) throw new OcspError("revocationReason");
+                Asn1.Node en = Asn1.expect(e.get(0), Asn1.ENUMERATED, "revocationReason");
+                int n = en.length();
+                if (n == 0 || n > 4) throw new OcspError("revocationReason");
+                if (n > 1) {
+                    int b0 = en.buf[en.vs] & 0xff;
+                    int b1 = en.buf[en.vs + 1] & 0xff;
+                    if (b0 == 0 && (b1 & 0x80) == 0 || b0 == 0xff && (b1 & 0x80) != 0) throw new OcspError("revocationReason");
+                }
+                out.reason = Asn1.intValue(en.value()).intValue();
+            }
+        }
+        if (produced != null && produced.tag == Asn1.GENERALIZED_TIME) {
+            try {
+                out.producedAt = Asn1.preciseTime(produced);
+            } catch (RuntimeException e) {
+                throw new OcspError("producedAt");
+            }
+        } else {
+            throw new OcspError("producedAt");
+        }
         out.thisUpdate = Asn1.preciseTime(Asn1.expect(Asn1.at(single, 2), Asn1.GENERALIZED_TIME, "thisUpdate"));
         for (int k = 3; k < single.size(); k++) {
             Asn1.Node x = single.get(k);
@@ -292,6 +353,26 @@ final class Revocation {
         out.serial = Asn1.intValue(Asn1.expect(Asn1.at(cid, 3), Asn1.INTEGER, "serial").value());
         out.certificate = certificate;
         return out;
+    }
+
+    private static final String OID_OCSP_NOCHECK = "1.3.6.1.5.5.7.48.1.5";
+    private static final String KP_OCSP_SIGNING = "1.3.6.1.5.5.7.3.9";
+
+    /**
+     * Go validate.OCSPResponderOK (RFC 6960 §4.2.2.2, corpus v16): no embedded certificate, or the issuer itself (byte-
+     * equal, or the same subject + SPKI), signed the response; otherwise the embedded responder certificate must be
+     * issued by [issuer] (issuer name, CheckSignatureFrom), carry id-kp-OCSPSigning and id-pkix-ocsp-nocheck, and the
+     * response's producedAt must lie within its validity.
+     */
+    static boolean ocspResponderOk(OcspResp resp, Cert issuer) {
+        Cert rc = resp.certificate;
+        if (rc == null || sameCertKey(rc, issuer)) return true;
+        if (!Arrays.equals(rc.rawIssuer, issuer.rawSubject) || !Evaluate.checkSigFrom(rc, issuer) || !rc.extKeyUsage().contains(KP_OCSP_SIGNING)
+            || rc.extensionValue(OID_OCSP_NOCHECK) == null) {
+            return false;
+        }
+        Instant p = resp.producedAt;
+        return !GoFmt.isZero(p) && !before(p, Evaluate.notBefore(rc)) && !after(p, Evaluate.notAfter(rc));
     }
 
     /** a and b are the same certificate or the same subject + key. */
