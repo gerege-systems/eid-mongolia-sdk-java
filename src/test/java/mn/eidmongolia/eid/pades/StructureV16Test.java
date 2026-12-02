@@ -331,7 +331,7 @@ public class StructureV16Test {
         assertTrue("4097 bytes", unsafe("/Length 3 0 R", "%" + "x".repeat(4078) + "\n4"));
     }
 
-    /** Five /Fl object streams of 55 MiB each (one member, "N 0 << /K 1 >>") and their members in the xref. */
+    /** Five FlateDecode object streams of 55 MiB each (one member, "N 0 << /K 1 >>") and their members in the xref. */
     private static byte[] flBombs() {
         int k = 5;
         ByteArrayOutputStream o = new ByteArrayOutputStream();
@@ -351,7 +351,7 @@ public class StructureV16Test {
             System.arraycopy(obj, 0, data, 16, obj.length);
             byte[] z = deflate(data);
             off[id] = o.size();
-            o.writeBytes(latin1(id + " 0 obj\n<< /Type /ObjStm /Filter /Fl /N 1 /First 16 /Length " + z.length + " >>\nstream\n"));
+            o.writeBytes(latin1(id + " 0 obj\n<< /Type /ObjStm /Filter /FlateDecode /N 1 /First 16 /Length " + z.length + " >>\nstream\n"));
             o.writeBytes(z);
             o.writeBytes(latin1("\nendstream\nendobj\n"));
         }
@@ -423,8 +423,8 @@ public class StructureV16Test {
 
     @Test
     public void readerStreamWorkLimit() {
-        // /Fl (the abbreviation) is decoded by this reader but not charged by the structure pre-check: five 60 MiB zlib
-        // bombs exceed the reader's 256 MiB stream work limit.
+        // Five 60 MiB zlib bombs (/Fl is no longer decoded — Go applyFilter reads FlateDecode only, pdf read.go:984-988)
+        // exceed the reader's 256 MiB stream work limit.
         byte[] bomb = deflate(new byte[60 << 20]);
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         o.writeBytes(latin1("%PDF-1.7\n"));
@@ -434,7 +434,7 @@ public class StructureV16Test {
         o.writeBytes(latin1("1 0 obj\n<< /Type /Catalog >>\nendobj\n"));
         for (int i = 0; i < k; i++) {
             off[i + 2] = o.size();
-            o.writeBytes(latin1((i + 2) + " 0 obj\n<< /Filter /Fl /Length " + bomb.length + " >>\nstream\n"));
+            o.writeBytes(latin1((i + 2) + " 0 obj\n<< /Filter /FlateDecode /Length " + bomb.length + " >>\nstream\n"));
             o.writeBytes(bomb);
             o.writeBytes(latin1("\nendstream\nendobj\n"));
         }
