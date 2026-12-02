@@ -24,8 +24,18 @@ import java.util.zip.Inflater;
  * streams cached so one stream is never inflated once per member object.
  */
 final class DReader {
-    static final class PdfError extends RuntimeException {
+    static class PdfError extends RuntimeException {
         PdfError(String m) {
+            super(m);
+        }
+    }
+
+    /**
+     * Where the Go library panics while setting a stream reader up (pdf read.go Value.Reader / applyFilter, v0.1.4
+     * :956-1000) — extraction then fails (PDF_INVALID) instead of skipping the stream ({@link #readerSetup}).
+     */
+    static final class SetupError extends PdfError {
+        SetupError(String m) {
             super(m);
         }
     }
@@ -543,6 +553,52 @@ final class DReader {
             return data instanceof PStr ? ((PStr) data).b : new byte[0];
         }
 
+        /**
+         * Go Value.Reader's setup, without reading the data: /Filter null, a name or an array (else panic); each filter
+         * FlateDecode; the first filter's zlib header (2 bytes within /Length) valid without a preset dictionary
+         * (zlib.NewReader); a /Predictor (Go's /Filter–/DecodeParms shape: a name filter gets /DecodeParms, an array
+         * filter /DecodeParms[i]) null or 12. Failure → {@link SetupError}. A later filter's header is read from decoded
+         * data in Go; it is not pre-checked here (left to the read, an ordinary error).
+         */
+        void readerSetup() {
+            if (!(data instanceof PStream)) throw new SetupError("stream not present");
+            Value filter = key("Filter");
+            Value param = key("DecodeParms");
+            switch (filter.kind()) {
+                case "null":
+                    return;
+                case "name":
+                    setupFilter(filter.name(), true, param);
+                    return;
+                case "array":
+                    for (int i = 0; i < filter.len(); i++) setupFilter(filter.index(i).name(), i == 0, param.index(i));
+                    return;
+                default:
+                    throw new SetupError("unsupported filter");
+            }
+        }
+
+        private void setupFilter(String name, boolean first, Value param) {
+            if (!name.equals("FlateDecode")) throw new SetupError("unknown filter " + name);
+            if (first) {
+                long n = key("Length").int64();
+                int off = ((PStream) data).offset;
+                if (n < 2 || (long) off + 2 > bytes.length) throw new SetupError("zlib: no header");
+                int cmf = bytes[off] & 0xff;
+                int flg = bytes[off + 1] & 0xff;
+                if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20) != 0) {
+                    throw new SetupError("zlib: invalid header");
+                }
+            }
+            Value pred = param.key("Predictor");
+            if (!pred.kind().equals("null") && !(pred.kind().equals("int") && pred.int64() == 12)) throw new SetupError("unknown predictor");
+        }
+
+        /** {@link DReader#unsafeStream} of this value. */
+        boolean unsafeStream() {
+            return DReader.this.unsafeStream(this);
+        }
+
         /** The stream's /Length (int64; 0 when absent), without reading it. */
         long streamLength() {
             return key("Length").int64();
@@ -650,6 +706,110 @@ final class DReader {
     private final Map<PStream, Map<Long, Long>> objStmIndexes = new java.util.IdentityHashMap<>();
     private long work;
     private long decodedBytes;
+
+    // ── Go pdfwork.StreamGuard (v0.33.0, corpus v16) ──
+
+    /** Go maxLengthObjBytes: the most bytes resolving an indirect /Length may read. */
+    static final int MAX_LENGTH_OBJ_BYTES = 4 << 10;
+    /** Object numbers stored in object streams (xref entries with inStream), built on first use. */
+    private Set<Integer> inStreamIds;
+    /** /Length reference id → its object is a small integer object (measured once per reader). */
+    private final Map<Integer, Boolean> lengthOk = new HashMap<>();
+
+    /**
+     * Go {@code StreamGuard.Unsafe}: [v] is a stream the Go library may not read without work or memory the structure
+     * pre-check does not bound — in its raw dictionary, /Length, /Filter or /DecodeParms reference (depth ≤ 32) an object
+     * stored in an object stream; /Filter or /DecodeParms hold any reference (depth &gt; 32 counts); a /DecodeParms
+     * parameter dictionary (or array element, depth ≤ 4; deeper counts) has /Predictor other than the integer 1 (null
+     * included); or /Length is a reference whose object takes more than {@link #MAX_LENGTH_OBJ_BYTES} to read or is not an
+     * integer. This reader decodes such streams safely, but the verdict must match Go: their evidence is absent.
+     */
+    boolean unsafeStream(Value v) {
+        if (!(v.data instanceof PStream)) return false;
+        Map<String, Object> hdr = ((PStream) v.data).hdr;
+        if (inStreamIds == null) {
+            inStreamIds = new HashSet<>();
+            for (Xref x : xref) if (x != null && x.inStream) inStreamIds.add(x.ptr[0]);
+        }
+        for (String k : new String[] {"Length", "Filter", "DecodeParms"}) {
+            if (hdr.containsKey(k) && refsInto(hdr.get(k), 0)) return true;
+        }
+        for (String k : new String[] {"Filter", "DecodeParms"}) {
+            if (hdr.containsKey(k) && hasRef(hdr.get(k), 0)) return true;
+        }
+        if (hdr.containsKey("DecodeParms") && predictor(hdr.get("DecodeParms"), 0)) return true;
+        Object len = hdr.get("Length");
+        if (len instanceof PRef) {
+            PRef r = (PRef) len;
+            Boolean ok = lengthOk.get(r.id);
+            if (ok == null) {
+                ok = measureLength(r);
+                lengthOk.put(r.id, ok);
+            }
+            if (!ok) return true;
+        }
+        return false;
+    }
+
+    private boolean refsInto(Object v, int depth) {
+        if (depth > 32) return false;
+        if (v instanceof PRef) return inStreamIds.contains(((PRef) v).id);
+        if (v instanceof Map) {
+            for (Object x : asDict(v).values()) if (refsInto(x, depth + 1)) return true;
+        } else if (v instanceof List) {
+            for (Object x : asArr(v)) if (refsInto(x, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasRef(Object v, int depth) {
+        if (depth > 32) return true;
+        if (v instanceof PRef) return true;
+        if (v instanceof Map) {
+            for (Object x : asDict(v).values()) if (hasRef(x, depth + 1)) return true;
+        } else if (v instanceof List) {
+            for (Object x : asArr(v)) if (hasRef(x, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static boolean predictor(Object v, int depth) {
+        if (depth > 4) return true;
+        if (v instanceof Map) {
+            Map<String, Object> m = asDict(v);
+            if (!m.containsKey("Predictor")) return false;
+            Object p = m.get("Predictor");
+            return !(p instanceof Long) || (Long) p != 1L;
+        }
+        if (v instanceof List) {
+            for (Object x : asArr(v)) if (predictor(x, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Go measureLength: resolving [r] reads `N G obj value endobj` (and the byte ending "endobj") from its xref offset —
+     * at most {@link #MAX_LENGTH_OBJ_BYTES} — and yields an integer. Charged to the work budget.
+     */
+    private boolean measureLength(PRef r) {
+        if (r.id < 0 || r.id >= xref.size()) return false;
+        Xref xr = xrefAt(r.id);
+        if (xr.ptr[0] != r.id || xr.ptr[1] != r.gen || xr.inStream || xr.offset <= 0 || xr.offset >= bytes.length) return false;
+        int off = (int) xr.offset;
+        // A window one byte past the limit: a read that needs more is over the limit (and fails here as at EOF).
+        byte[] w = Arrays.copyOfRange(bytes, off, (int) Math.min(bytes.length, (long) off + MAX_LENGTH_OBJ_BYTES + 1));
+        charge(w.length);
+        Lexer lx = new Lexer(w, 0, false);
+        try {
+            Object def = lx.readObject();
+            if (!(def instanceof ObjDef) || !ptrEq(((ObjDef) def).ptr, new int[] {r.id, r.gen})) return false;
+            if (!(((ObjDef) def).obj instanceof Long)) return false;
+            // "endobj" was read and the byte after it unread: the library read pos + 1 bytes.
+            return lx.pos < w.length && lx.pos + 1 <= MAX_LENGTH_OBJ_BYTES;
+        } catch (PdfError e) {
+            return false;
+        }
+    }
 
     /** Charges [n] bytes of copying / inflating to the reader's total work budget. */
     private void charge(long n) {

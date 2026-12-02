@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import mn.eidmongolia.eid.internal.Cert;
+import mn.eidmongolia.eid.internal.CrlScope;
 import mn.eidmongolia.eid.internal.Text;
 
 /**
@@ -37,15 +38,41 @@ final class Evaluate {
     private Evaluate() {
     }
 
+    /**
+     * Go validate.CertStatus. reason — when revoked, the CRLReason (RFC 5280 §5.3.1: OCSP revocationReason / CRL
+     * reasonCode, absent → 0 = unspecified); the TSA rule ({@link Revocation#benignTsaRevocation}) reads it.
+     */
     static final class CertStatus {
-        final boolean issued;
-        final boolean revoked;
-        final Instant revokedAt;
+        boolean issued;
+        boolean revoked;
+        Instant revokedAt;
+        int reason;
 
         CertStatus(boolean issued, boolean revoked, Instant revokedAt) {
+            this(issued, revoked, revokedAt, 0);
+        }
+
+        CertStatus(boolean issued, boolean revoked, Instant revokedAt, int reason) {
             this.issued = issued;
             this.revoked = revoked;
             this.revokedAt = revokedAt;
+            this.reason = reason;
+        }
+
+        /**
+         * Go CertStatus.AddRevocation: merges one piece of revocation evidence (DSS, online) — revokedAt = the earliest;
+         * reason = a benign one only while every piece is benign, else the first non-benign reason (fail closed).
+         */
+        void addRevocation(Instant at, int r) {
+            if (!revoked) {
+                issued = true;
+                revoked = true;
+                revokedAt = at;
+                reason = r;
+                return;
+            }
+            if (Revocation.before(at, revokedAt)) revokedAt = at;
+            if (CrlScope.benignReason(reason) && !CrlScope.benignReason(r)) reason = r;
         }
     }
 
@@ -350,10 +377,27 @@ final class Evaluate {
             Instant at = now;
             Instant signingTime = null;
             List<Cert> tsChain = null;
+            boolean tsaUnknown = false;
             if (r.timestamp != null) {
                 Ts ts = evaluateTimestamp(r.timestamp);
                 tsChain = ts.chain;
                 s.timestamp = ts.info;
+                if (ts.ok) {
+                    // The TSA certificate's revocation — the signer's source (DSS / online), at the token's genTime.
+                    switch (tsaRevocation(ts.chain, r.timestamp.time)) {
+                        case "revoked":
+                            // At / before genTime, or with a reason that may mean key compromise: that key can write
+                            // any genTime → the timestamp is not trusted.
+                            ts.info.trusted = false;
+                            ts.ok = false;
+                            break;
+                        case "unknown":
+                            tsaUnknown = true;
+                            break;
+                        default:
+                            break;
+                    }
+                }
                 if (ts.ok) {
                     signingTime = r.timestamp.time;
                     s.signingTime = GoFmt.formatTime(signingTime);
@@ -383,6 +427,8 @@ final class Evaluate {
             } else if (info.revocation.status.equals("unknown") && trusted) {
                 s.problems.add(REVOCATION_UNKNOWN);
             }
+            // The TSA's revocation undetermined: not "valid", as for the signer (even though the timestamp is used).
+            if (tsaUnknown && !s.problems.contains(REVOCATION_UNKNOWN)) s.problems.add(REVOCATION_UNKNOWN);
             // SDK rule (as .NET): a platform-attested name only for a document covered or extended only by signatures.
             boolean unmodified = r.coversWhole || r.laterSignaturesOnly;
             if (trusted && unmodified && info.issuedByEid && info.usage.equals("document_signer") && !s.problems.contains(REVOKED)) {
@@ -403,6 +449,25 @@ final class Evaluate {
             }
             s.indication = indication(s.problems);
             return s;
+        }
+
+        /**
+         * Go Validator.tsaRevocation: the TSA certificate's (chain[0], issuer chain[1]) status at genTime [at] from the
+         * signer's status source, for any issuer of the trusted chain — "good" | "revoked" | "unknown". Revoked strictly
+         * after genTime with a benign reason ({@link Revocation#benignTsaRevocation}) is "good".
+         */
+        private String tsaRevocation(List<Cert> chain, Instant at) {
+            if (chain == null || chain.size() < 2 || status == null) return "unknown";
+            CertStatus st;
+            try {
+                st = status.certStatus(chain.get(0), chain.get(1), at);
+            } catch (IOException | RuntimeException e) {
+                rethrowInterrupt(e);
+                return "unknown";
+            }
+            if (!st.issued) return "unknown";
+            if (st.revoked && !Revocation.benignTsaRevocation(st.revokedAt, st.reason, at)) return "revoked";
+            return "good";
         }
 
         private static PdfReport.SignatureReport fail(PdfReport.SignatureReport s, String p) {
@@ -485,9 +550,10 @@ final class Evaluate {
 
     // ── LTV (ltv.go) ──
 
-    private static final String OID_OCSP_NOCHECK = "1.3.6.1.5.5.7.48.1.5";
-
-    /** Go ltvCoverage. */
+    /**
+     * Go ltvCoverage: chains = {signer chain, TSA chain}. For the TSA chain's first certificate, revocation evidence
+     * strictly after [at] with a benign reason ({@link Revocation#benignTsaRevocation}) also counts as coverage.
+     */
     static PdfReport.LtvInfo ltvCoverage(Extract.RawDss dss, Instant at, Instant now, List<List<Cert>> chains, Memo memo) {
         PdfReport.LtvInfo out = new PdfReport.LtvInfo();
         List<Revocation.Crl> crls = new ArrayList<>();
@@ -498,7 +564,8 @@ final class Evaluate {
             }
         }
         List<byte[]> seen = new ArrayList<>();
-        for (List<Cert> chain : chains) {
+        for (int ci = 0; ci < chains.size(); ci++) {
+            List<Cert> chain = chains.get(ci);
             for (int i = 0; i + 1 < chain.size(); i++) {
                 Cert cert = chain.get(i);
                 Cert issuer = chain.get(i + 1);
@@ -506,38 +573,36 @@ final class Evaluate {
                 for (byte[] x : seen) if (Arrays.equals(x, cert.raw)) dup = true;
                 if (dup) continue;
                 seen.add(cert.raw);
-                if (!covered(cert, issuer, at, now, dss == null ? List.of() : dss.ocsps, crls, memo)) out.missing.add(GoFmt.commonName(cert.rawSubject));
+                boolean tsa = ci == 1 && i == 0;
+                if (!covered(cert, issuer, at, now, tsa, dss == null ? List.of() : dss.ocsps, crls, memo)) out.missing.add(GoFmt.commonName(cert.rawSubject));
             }
         }
         out.complete = out.missing.isEmpty() && !seen.isEmpty();
         return out;
     }
 
-    private static boolean covered(Cert cert, Cert issuer, Instant at, Instant now, List<byte[]> ocsps, List<Revocation.Crl> crls, Memo memo) {
+    private static boolean covered(Cert cert, Cert issuer, Instant at, Instant now, boolean tsa, List<byte[]> ocsps, List<Revocation.Crl> crls,
+                                   Memo memo) {
         for (byte[] der : ocsps) {
             Revocation.OcspResp resp = memo.parseOcsp(der, cert, issuer);
-            if (resp == null) continue;
-            if (!resp.status.equals("good") || !memo.certIdMatches(der, cert, issuer)) continue;
-            if (resp.certificate != null && !Arrays.equals(resp.certificate.raw, issuer.raw)
-                && resp.certificate.extensionValue(OID_OCSP_NOCHECK) == null) {
-                continue;
-            }
+            if (resp == null || !memo.certIdMatches(der, cert, issuer)) continue;
+            boolean benign = tsa && resp.status.equals("revoked") && Revocation.benignTsaRevocation(resp.revokedAt, resp.reason, at);
+            if (!resp.status.equals("good") && !benign) continue;
+            // Delegated responder: issued by the issuer, OCSPSigning, nocheck, valid at producedAt (OCSPResponderOK).
+            if (!Revocation.ocspResponderOk(resp, issuer)) continue;
             if (Revocation.ocspFreshAt(resp, at, now)) return true;
         }
         for (Revocation.Crl crl : crls) {
-            if (!memo.crlFor(crl, cert, issuer) || !Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, at, now)) continue;
-            if (Revocation.crlListed(crl, cert) != null) continue;
+            // Only a CRL whose scope covers the certificate completely (delta / onlySomeReasons are never "good").
+            if (memo.crlScope(crl, cert, issuer) != CrlScope.COMPLETE || !Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, at, now)) continue;
+            int k = Revocation.crlRevokedIn(crl, cert, CrlScope.COMPLETE);
+            if (k >= 0 && !(tsa && Revocation.benignTsaRevocation(crl.revokedTimes.get(k), crl.revokedReasons.get(k), at))) continue;
             return true;
         }
         return false;
     }
 
     // ── revocation sources ──
-
-    private static boolean responderOk(Revocation.OcspResp resp, Cert issuer) {
-        if (resp.certificate == null || Arrays.equals(resp.certificate.raw, issuer.raw)) return true;
-        return resp.certificate.extKeyUsage().contains(KP_OCSP_SIGNING);
-    }
 
     /** Go ocspFor: der is cert's response (CertID = issuer + serial), signed by the issuer or its OCSPSigning responder. */
     private static Revocation.OcspResp ocspFor(byte[] der, Cert cert, Cert issuer) {
@@ -547,11 +612,17 @@ final class Evaluate {
         } catch (RuntimeException e) {
             return null;
         }
-        if (!resp.serial.equals(cert.serial) || !Revocation.ocspCertIdMatches(der, cert, issuer) || !responderOk(resp, issuer)) return null;
+        if (!resp.serial.equals(cert.serial) || !Revocation.ocspCertIdMatches(der, cert, issuer) || !Revocation.ocspResponderOk(resp, issuer)) {
+            return null;
+        }
         return resp;
     }
 
-    /** Go dssStatus: from the document's DSS. Any revoked evidence wins (earliest time); else fresh good; else not issued. */
+    /**
+     * Go dssStatus: from the document's DSS. Any revoked evidence wins, merged with {@link CertStatus#addRevocation}
+     * (earliest time, compromise-type reason if any); else fresh good (OCSP, or a CRL whose scope covers the certificate
+     * completely); else not issued. A partial CRL (delta, onlySomeReasons) is revocation evidence only.
+     */
     static final class DssStatus implements StatusSource {
         private final Extract.RawDss dss;
         private final Instant now;
@@ -566,30 +637,32 @@ final class Evaluate {
 
         @Override
         public CertStatus certStatus(Cert cert, Cert issuer, Instant at) {
-            Instant revoked = null;
+            CertStatus st = new CertStatus(false, false, null);
             boolean good = false;
             if (dss != null) {
                 for (byte[] der : dss.ocsps) {
                     Revocation.OcspResp resp = memo.ocspFor(der, cert, issuer);
                     if (resp == null) continue;
                     if (resp.status.equals("revoked")) {
-                        if (revoked == null || Revocation.before(resp.revokedAt, revoked)) revoked = resp.revokedAt;
+                        st.addRevocation(resp.revokedAt, resp.reason);
                     } else if (resp.status.equals("good")) {
                         good |= Revocation.ocspFreshAt(resp, at, now);
                     }
                 }
                 for (byte[] der : dss.crls) {
                     Revocation.Crl crl = memo.crl(der);
-                    if (crl == null || !memo.crlFor(crl, cert, issuer)) continue;
-                    Instant t = Revocation.crlListed(crl, cert);
-                    if (t != null) {
-                        if (revoked == null || Revocation.before(t, revoked)) revoked = t;
-                    } else {
+                    if (crl == null) continue;
+                    int scope = memo.crlScope(crl, cert, issuer);
+                    if (scope == CrlScope.OUT_OF_SCOPE) continue;
+                    int k = Revocation.crlRevokedIn(crl, cert, scope);
+                    if (k >= 0) {
+                        st.addRevocation(crl.revokedTimes.get(k), crl.revokedReasons.get(k));
+                    } else if (scope == CrlScope.COMPLETE) {
                         good |= Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, at, now);
                     }
                 }
             }
-            if (revoked != null) return new CertStatus(true, true, revoked);
+            if (st.revoked) return st;
             if (good) return new CertStatus(true, false, null);
             return new CertStatus(false, false, null);
         }
@@ -597,7 +670,11 @@ final class Evaluate {
 
     static final int ONLINE_OCSP_MAX = 16 << 10;
 
-    /** Go onlineStatus: AIA OCSP, else CDP CRL (current status, fresh at now); no answer → the fallback (DSS). */
+    /**
+     * Go onlineStatus: AIA OCSP, else CDP CRL (current status, fresh at now); no answer → the fallback (DSS). Online
+     * "good" still takes the DSS's revoked evidence; an online revocation with a benign reason is merged with the DSS's
+     * revoked evidence (a keyCompromise there makes a TSA timestamp untrusted).
+     */
     static final class OnlineStatus implements StatusSource {
         private final Fetch f;
         private final StatusSource fallback;
@@ -617,9 +694,15 @@ final class Evaluate {
             if (hit != null) return hit;
             CertStatus st = ocsp(cert, issuer);
             if (st == null) st = crl(cert, issuer);
-            if (fallback != null && (st == null || !st.revoked)) {
+            if (fallback != null && (st == null || !st.revoked || Revocation.benignTsaRevocation(st.revokedAt, st.reason, Asn1.ZERO))) {
                 CertStatus fst = fallback.certStatus(cert, issuer, at);
-                if (st == null || fst.revoked) st = fst;
+                if (st == null) {
+                    st = fst;
+                } else if (fst.revoked && st.revoked) {
+                    st.addRevocation(fst.revokedAt, fst.reason);
+                } else if (fst.revoked) {
+                    st = fst;
+                }
             }
             if (st == null) st = new CertStatus(false, false, null);
             cache.put(key, st);
@@ -646,10 +729,10 @@ final class Evaluate {
                 if (resp == null) continue;
                 Cert rc = resp.certificate;
                 if (rc != null && !Revocation.sameCertKey(rc, issuer) && !validAt(rc, now)) continue;
-                if (resp.status.equals("revoked")) return new CertStatus(true, true, resp.revokedAt);
+                if (resp.status.equals("revoked")) return new CertStatus(true, true, resp.revokedAt, resp.reason);
                 if (!Revocation.ocspFreshAt(resp, now, now)) continue;
                 if (resp.status.equals("good")) return new CertStatus(true, false, null);
-                return new CertStatus(false, false, null);
+                // unknown is no answer (corpus v16): the next URL, then the CDP CRL, then the DSS.
             }
             return null;
         }
@@ -663,10 +746,12 @@ final class Evaluate {
                     rethrowInterrupt(e);
                     continue;
                 }
-                if (crl == null || !Revocation.crlFor(crl, cert, issuer)) continue;
-                Instant t = Revocation.crlListed(crl, cert);
-                if (t != null) return new CertStatus(true, true, t);
-                if (Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, now, now)) return new CertStatus(true, false, null);
+                if (crl == null) continue;
+                int scope = Revocation.crlScope(crl, cert, issuer);
+                if (scope == CrlScope.OUT_OF_SCOPE) continue;
+                int k = Revocation.crlRevokedIn(crl, cert, scope);
+                if (k >= 0) return new CertStatus(true, true, crl.revokedTimes.get(k), crl.revokedReasons.get(k));
+                if (scope == CrlScope.COMPLETE && Revocation.freshAt(crl.thisUpdate, crl.nextUpdate, now, now)) return new CertStatus(true, false, null);
             }
             return null;
         }
@@ -708,7 +793,7 @@ final class Evaluate {
         private final Map<Key, Object> parsed = new HashMap<>();
         private final Map<Key, Object> fors = new HashMap<>();
         private final Map<Key, Boolean> ids = new HashMap<>();
-        private final Map<Key, Boolean> crlFors = new HashMap<>();
+        private final Map<Key, Integer> crlScopes = new HashMap<>();
 
         Revocation.Crl crl(byte[] der) {
             Object v = crls.computeIfAbsent(der, d -> {
@@ -718,8 +803,9 @@ final class Evaluate {
             return v == NONE ? null : (Revocation.Crl) v;
         }
 
-        boolean crlFor(Revocation.Crl crl, Cert cert, Cert issuer) {
-            return crlFors.computeIfAbsent(new Key(null, crl, cert, issuer), k -> Revocation.crlFor(crl, cert, issuer));
+        /** Revocation.crlScope (issuer signature included) once per (CRL, certificate, issuer). */
+        int crlScope(Revocation.Crl crl, Cert cert, Cert issuer) {
+            return crlScopes.computeIfAbsent(new Key(null, crl, cert, issuer), k -> Revocation.crlScope(crl, cert, issuer));
         }
 
         /** parseOcsp(der, cert.serial, issuer), or null on any failure. */

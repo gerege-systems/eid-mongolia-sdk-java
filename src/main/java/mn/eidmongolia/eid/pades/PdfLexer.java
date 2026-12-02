@@ -16,6 +16,8 @@ final class PdfLexer {
     }
 
     PdfLexer(byte[] b, int pos) {
+        // every loop here stops at b.length; a negative start would index before the data (AIOOBE, not PdfException)
+        if (pos < 0) throw new PdfException("negative offset " + pos);
         this.b = b;
         this.pos = pos;
     }
@@ -253,8 +255,14 @@ final class PdfLexer {
                         PdfObj value = parseObject(depth + 1);
                         // null value = absent key (§7.3.7); the last duplicate wins (Go map, [Structure]), so a later null
                         // removes an earlier value — `/Filter /FlateDecode /Filter null` is unfiltered for both.
-                        if (value.isNull()) d.entries.remove(((PdfObj.Name) key).v());
-                        else d.entries.put(((PdfObj.Name) key).v(), value);
+                        String k = ((PdfObj.Name) key).v();
+                        if (value.isNull()) {
+                            d.entries.remove(k);
+                            d.nullKeys.add(k);
+                        } else {
+                            d.entries.put(k, value);
+                            d.nullKeys.remove(k);
+                        }
                     }
                     return new PdfObj.Dict(d);
                 }

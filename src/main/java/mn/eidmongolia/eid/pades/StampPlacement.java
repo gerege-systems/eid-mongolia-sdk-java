@@ -88,6 +88,8 @@ final class StampPlacement {
         List<long[]> occ;
         try {
             occ = Occupancy.scan(rd, page, pageId, box);
+        } catch (PdfReader.WorkLimit e) {
+            throw e;
         } catch (Exception e) {
             return new Result(x, y, Status.UNSCANNED);
         }

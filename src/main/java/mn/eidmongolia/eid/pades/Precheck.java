@@ -128,6 +128,8 @@ final class Precheck {
         for (SigDict s : sigs) {
             try {
                 checked.add(checkPriorSignature(doc, s));
+            } catch (PdfReader.WorkLimit e) {
+                throw new EidPadesException.PdfInvalid("not a PDF or damaged: " + e.getMessage());
             } catch (Exception e) {
                 throw new EidPadesException.PdfPriorSignatureInvalid("prior signature invalid: " + e.getMessage());
             }
@@ -196,6 +198,8 @@ final class Precheck {
                 PdfObj v = strictObj(r, new PdfRef(id, xrefGen(r, id)));
                 if (!(v instanceof PdfObj.Dict)) continue;
                 d = ((PdfObj.Dict) v).d();
+            } catch (PdfReader.WorkLimit e) {
+                throw e; // the reader's work limit fails the operation (Go: LimitError is re-panicked)
             } catch (RuntimeException e) {
                 continue;
             }
@@ -204,6 +208,8 @@ final class Precheck {
             String ft;
             try {
                 ft = strict(r, d.get("FT")).name();
+            } catch (PdfReader.WorkLimit e) {
+                throw e; // the reader's work limit fails the operation (Go: LimitError is re-panicked)
             } catch (RuntimeException e) {
                 continue;
             }
@@ -278,6 +284,10 @@ final class Precheck {
         PdfObj.Stream ns = (PdfObj.Stream) n;
         // /Filter: absent or a DIRECT null only (an indirect one, even to null, is not "absent" — §6.3).
         if (!(ns.d().get("Filter") instanceof PdfObj.Null)) return new Object[] {null, end};
+        // Go v0.33.0: a stamp stream the Go reader may not read (StreamGuard — /Length or /DecodeParms into an object
+        // stream, a reference in /DecodeParms, a predictor, an oversized indirect /Length) is a read failure of this
+        // candidate, like an unreadable stream (PDF_INVALID). Other keys (/Resources …) do not matter.
+        if (new StreamGuard(r).unsafe(ns)) throw new PdfException("the stamp stream's header cannot be read safely");
         // Go Value.Reader: /Length (resolved; non-integer → 0) bytes from the stream start; /DecodeParms is resolved too.
         PdfObj len = strict(r, ns.d().get("Length"));
         strict(r, ns.d().get("DecodeParms"));
@@ -344,6 +354,8 @@ final class Precheck {
         try {
             PdfReader r = PdfReader.open(doc);
             return !r.trailer.get("Encrypt").isNull();
+        } catch (PdfReader.WorkLimit e) {
+            throw new EidPadesException.PdfInvalid("not a PDF or damaged: " + e.getMessage());
         } catch (Exception e) {
             return Structure.hasEncryptRef(doc);
         }
@@ -457,6 +469,8 @@ final class Precheck {
                 }
             }
             return null;
+        } catch (PdfReader.WorkLimit e) {
+            throw new EidPadesException.PdfInvalid("not a PDF or damaged: " + e.getMessage());
         } catch (Exception e) {
             return null;
         }
