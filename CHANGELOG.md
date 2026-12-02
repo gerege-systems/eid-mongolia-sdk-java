@@ -2,6 +2,65 @@
 
 Бүх өөрчлөлт `changelog.d/`-ээр орж, release бүрд энд нэгтгэгдэнэ.
 
+## 0.4.0 — 2026-12-02
+
+Same artifact and coordinates. `EidPades.validatePdf` follows the Go reference v0.33.0 validator rules (corpus v16,
+112/112; the previous 80 cases unchanged): CRL scope, delegated OCSP responders, TSA revocation and stricter DSS /
+stream reading. The public API is unchanged; documents produced by the CA and the eID clients validate as before. Some
+malformed or unusual documents now get a different verdict — read **Upgrade notes**.
+
+### Changed verdicts (`validatePdf`, LTV collection in `complete`)
+
+- **CRL scope** (RFC 5280 §6.3.3): a CRL counts only when it covers the certificate — issuer has `cRLSign`; Issuing
+  Distribution Point user-only / CA-only / attribute-only scope and distributionPoint name must match the
+  certificate's CRL distribution point; indirect CRLs, CRLs / entries with unknown critical extensions are not used;
+  delta CRLs, `onlySomeReasons` and reason-limited distribution points may show `revoked`, never `good`.
+- **Delegated OCSP responder:** counted only when issued by the certificate's issuer, with `id-kp-OCSPSigning` and
+  `id-pkix-ocsp-nocheck`, valid at the response's producedAt; otherwise ignored (may give `revocation_unavailable`).
+  With several certificates in a response only the first is used (as `x/crypto/ocsp`).
+- **TSA revocation:** the timestamp authority's certificate is checked like the signer's, at the timestamp time.
+  Revoked after the timestamp for affiliationChanged / superseded / cessationOfOperation → timestamp valid; at / before
+  it, or for another / no reason → `timestamp_invalid`; undetermined → `revocation_unavailable`.
+- **Online OCSP `unknown`** = no answer: next URL, CDP CRL, then the document DSS (signer, CA and TSA alike).
+- **Unsafe DSS streams are skipped** (not evidence; may give `revocation_unavailable` or incomplete LTV): `/Length`,
+  `/Filter` or `/DecodeParms` pointing into an object stream; references inside `/Filter` / `/DecodeParms`; a
+  predictor; an indirect `/Length` object larger than 4 KiB. `complete` decodes an old DSS stream only up to 4 MiB
+  (was 64 MiB) and rewrites the same evidence byte-identically to Go.
+
+### Security
+
+- **New `PDF_INVALID` limits** (`prepare`, `sealPdf`, `suggestPlacement`, `complete`, `validatePdf`): object streams —
+  Σ(header pairs)² > 2^25, decode work > 2^33, `/Type /ObjStm` with `/Extends`; any stream's `/DecodeParms` `/Columns`
+  not a direct integer 1…2^20 (xref streams 1…64), or `/Predictor` / `/Columns` / `/DecodeParms` array elements as
+  references.
+- **Predictor parity:** `PdfReader` accepts only `/Predictor 12` (PNG Up) and ignores `/Colors` /
+  `/BitsPerComponent`, as Go; other predictors → `PDF_INVALID`. Before, a parameterised xref stream could make
+  `prepare` read a different xref table than Go, and `/Colors 268435455` allocated 1 GiB (`OutOfMemoryError`).
+  Truncated xref stream data or a non-PNG-Up row → `PDF_INVALID` (was a half table).
+- **Work cap:** total stream copy / decode work per reader ≤ 256 MiB, else the whole operation is `PDF_INVALID`.
+- **Filters as Go:** only `FlateDecode` (the `/Fl` abbreviation is no longer decoded); `/Filter`–`/DecodeParms` shape
+  as Go.
+- **Offsets:** a negative lexer start, or an object-stream `/First` + header offset outside the data (long arithmetic)
+  → error (was `ArrayIndexOutOfBoundsException` on int overflow); xref entry `-9223372036854775808` is skipped /
+  rejected without hanging. `endstream` search for streams without `/Length` is indexed (was quadratic in `prepare`).
+- CRL extensions are parsed with strict DER length rules (Go cryptobyte).
+
+### Upgrade notes (from 0.3.2)
+
+- **Stricter than Go (known difference):** the 256 MiB per-reader work cap is lower than Go's (1.5 GiB decode, 64 MiB
+  read), so some documents Go processes may be `PDF_INVALID` in Java.
+- Known limit (as Go): very large tagged documents with more than 55 000 elements in 200-member object streams →
+  `PDF_INVALID`.
+- Streams Go's reader fails to set up (unsupported filter / predictor, e.g. `/Predictor 1`) are now
+  `SELF_VALIDATION_FAILED` in `complete` and `PDF_INVALID` in `validatePdf` (were skipped).
+- CA operators: retire a TSA certificate by revoking it with superseded (4) or cessationOfOperation (5) (RFC 3161 §4);
+  keyCompromise, unspecified or no reason invalidates every timestamp it issued.
+
+### Release preparation
+
+- Version 0.4.0 (`build.gradle.kts` default; the tag sets it for JitPack and the release workflow); README (mn/en/zh)
+  install snippets and support-matrix heading. Changelog assembled from `changelog.d` (PR #22).
+
 ## 0.3.2 — 2026-12-01
 
 Same artifact and coordinates. PDF hardening with the same rules and error code (`PDF_INVALID`) as the Go reference
