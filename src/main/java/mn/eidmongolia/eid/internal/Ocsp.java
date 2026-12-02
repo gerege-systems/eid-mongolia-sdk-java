@@ -79,8 +79,8 @@ public final class Ocsp {
         Cert responder = null;
         if (basic.size() > 3 && basic.get(3).tag == Der.ctx(0)) {
             List<Der.Tlv> certs = basic.get(3).child(0).children();
-            // x/crypto/ocsp ParseResponseForCert: more than one embedded certificate → "bad number of certificates"
-            check(certs.size() <= 1, "OCSP response contains bad number of certificates");
+            // x/crypto/ocsp ParseResponseForCert (ocsp.go:554-563): several certificates are accepted, only the first
+            // is parsed and used (a responder embedding its chain).
             if (!certs.isEmpty()) responder = Cert.parse(certs.get(0).encoded());
         }
         if (responder != null) {

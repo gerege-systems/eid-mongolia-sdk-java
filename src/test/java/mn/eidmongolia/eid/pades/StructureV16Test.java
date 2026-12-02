@@ -147,6 +147,11 @@ public class StructureV16Test {
     }
 
     private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed, String xrefExtra, boolean flate, boolean predictor) {
+        return xrefStreamDoc(objs, compressed, xrefExtra, flate, predictor, -1);
+    }
+
+    /** [badRow] ≥ 0: that PNG-Up row's filter tag is 0 (None) instead of 2 (Up). */
+    private static byte[] xrefStreamDoc(List<String> objs, int[][] compressed, String xrefExtra, boolean flate, boolean predictor, int badRow) {
         ByteArrayOutputStream o = new ByteArrayOutputStream();
         o.writeBytes(latin1("%PDF-1.7\n"));
         int n = objs.size() + 2; // + object 0 + the xref stream
@@ -171,6 +176,7 @@ public class StructureV16Test {
             }
         }
         byte[] plain = predictor ? pngUp(rows.toByteArray(), 7) : rows.toByteArray();
+        if (badRow >= 0) plain[badRow * 8] = 0;
         byte[] r = flate ? deflate(plain) : plain;
         o.writeBytes(latin1(xid + " 0 obj\n<< /Type /XRef /Size " + n + " /W [1 4 2] /Root 1 0 R" + xrefExtra + (flate ? " /Filter /FlateDecode" : "")
             + " /Length " + r.length + " >>\nstream\n"));
@@ -258,6 +264,63 @@ public class StructureV16Test {
             } catch (PdfException expected) {
                 // ok
             }
+        }
+    }
+
+    @Test
+    public void predictorRowNotUpIsError() {
+        // Go pngUpReader (gerege-systems/pdf read.go:1029-1030): a row whose tag is not 2 → "malformed PNG-Up encoding",
+        // and readXrefStreamData (read.go:416-420) fails on it — no partial xref table.
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog /Marker 42 >>");
+        objs.add("<< /Other 1 >>");
+        String extra = " /DecodeParms << /Predictor 12 /Columns 7 >>";
+        for (int bad = 0; bad < 4; bad++) {
+            byte[] doc = xrefStreamDoc(objs, new int[0][], extra, true, true, bad);
+            try {
+                PdfReader.open(doc);
+                fail("row " + bad + " with tag 0 read");
+            } catch (PdfException expected) {
+                // ok
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void negativeAndHugeOffsetsTerminate() {
+        // TS hung (OOM) on this xref row; every reader here must reject or ignore it at once.
+        List<String> objs = new ArrayList<>();
+        objs.add("<< /Type /Catalog >>");
+        objs.add("<< /Other 1 >>");
+        String good = new String(classicDoc(objs), StandardCharsets.ISO_8859_1);
+        String[] rows = {"-9223372036854775808 00000 n", "9223372036854775807 00000 n", "-0000000001 00000 n", "0099999999 00000 n"};
+        for (String row : rows) {
+            String doc = good.replaceFirst("\\d{10} 00000 n (\\n)(?=\\d{10} 00000 n \\ntrailer)", row + " \n");
+            assertTrue(row, doc.contains(row));
+            byte[] b = latin1(doc);
+            try {
+                PdfReader r = PdfReader.open(b);
+                r.obj(new PdfRef(1, 0));
+            } catch (PdfException ok) {
+                // rejected
+            }
+            accepted(b);
+        }
+        // object-stream header offsets that point before or past the decoded data
+        for (String hdr : new String[] {"3 -100", "3 -2147483648", "3 2147483647", "3 999"}) {
+            String data = hdr + " << /K 1 >>";
+            List<String> o2 = new ArrayList<>();
+            o2.add("<< /Type /Catalog >>");
+            o2.add("<< /Type /ObjStm /N 1 /First " + (hdr.length() + 1) + " /Length " + data.length() + " >>\nstream\n" + data + "\nendstream");
+            o2.add("null");
+            byte[] b = xrefStreamDoc(o2, new int[][] {{3, 2, 0}});
+            try {
+                PdfObj x = PdfReader.open(b).obj(new PdfRef(3, 0));
+                fail(hdr + " read as " + x);
+            } catch (PdfException expected) {
+                // ok
+            }
+            accepted(b);
         }
     }
 

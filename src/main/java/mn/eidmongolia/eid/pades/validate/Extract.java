@@ -830,6 +830,9 @@ final class Extract {
             // evidence (revocation_unavailable / LTV incomplete), never PDF_INVALID.
             if (!e.kind().equals("stream") || e.unsafeStream()) continue;
             if (!seen.add(e.data)) continue;
+            // Go: e.Reader() panics on an unsupported filter / predictor / zlib header → the document is PDF_INVALID
+            // (extractWithBudget recovers), not a skipped item. /Predictor 1 passes the guard and lands here.
+            e.readerSetup();
             byte[] b;
             try {
                 long n = e.streamLength();

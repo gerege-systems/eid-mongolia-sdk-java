@@ -16,6 +16,8 @@ final class PdfLexer {
     }
 
     PdfLexer(byte[] b, int pos) {
+        // every loop here stops at b.length; a negative start would index before the data (AIOOBE, not PdfException)
+        if (pos < 0) throw new PdfException("negative offset " + pos);
         this.b = b;
         this.pos = pos;
     }

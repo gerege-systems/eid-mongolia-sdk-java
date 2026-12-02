@@ -36,14 +36,26 @@
     1 + `/Columns` байтын мөр), `/Colors` / `/BitsPerComponent`-ийг үл тооно, бусад predictor → `PDF_INVALID` (Go panic).
     Өмнө нь `/Colors 2` гэх мэт параметртэй xref stream-ээс `prepare` Go-оос өөр xref хүснэгт уншиж болдог байв, мөн
     `/Colors 268435455` нь 1 GiB-ийн массив → `OutOfMemoryError` (`validatePdf`, `prepare`).
-  - `PdfReader` нэг уншигчийн stream хуулах/задлах нийт ажил ≤ 256 MiB (`/Fl` товчлол бүтцийн шалгалтад тоологддоггүй —
-    олон жижиг zlib bomb); хязгаарт хүрвэл үйлдэл бүхэлдээ `PDF_INVALID` (алгасах/үргэлжлүүлэх газар байхгүй).
-    **Go-оос хатуу (мэдэгдэж буй зөрүү):** энэ хязгаарыг `validatePdf`-ийн бүтцийн урьдчилсан шалгалт мөн ашигладаг тул
-    Go тайлан гаргах зарим баримтад (≥ 256 MiB задлах `/Fl` stream-үүд) Java `PDF_INVALID` буцаана.
+  - `PdfReader` нэг уншигчийн stream хуулах/задлах нийт ажил ≤ 256 MiB (бүтцийн шалгалт зөвхөн xref / object stream-ийг
+    32 MiB-аар хязгаарладаг, бусад stream-ийг үгүй — олон жижиг zlib bomb); хязгаарт хүрвэл үйлдэл бүхэлдээ `PDF_INVALID`
+    (алгасах/үргэлжлүүлэх газар байхгүй). **Go-оос хатуу (мэдэгдэж буй зөрүү):** Go-ийн хязгаар өөр (1.5 GiB задлалт,
+    64 MiB унших) тул Go амжилттай боловсруулах зарим баримтад Java `PDF_INVALID` буцааж болно; `validatePdf`-ийн бүтцийн
+    шалгалт ч энэ уншигчийг ашигладаг (xref / object stream-ийн 32 MiB-ийн хязгаарын улмаас тэнд хүрэх магадлал бага).
   - `/Length`-гүй stream-ийн `endstream` хайлт индексээр (өмнө нь объект тутамд файлын төгсгөл хүртэл — квадрат ажил
     `prepare`-ийн урьдчилсан уншилтад); үр дүн өөрчлөгдөхгүй.
-  - OCSP хариунд нэгээс олон гэрчилгээ → хариуг ашиглахгүй (x/crypto/ocsp-тэй ижил); CRL-ийн өргөтгөлийг DER-ийн хатуу
-    уртын дүрмээр (Go cryptobyte) задална.
+  - CRL-ийн өргөтгөлийг DER-ийн хатуу уртын дүрмээр (Go cryptobyte) задална. OCSP хариунд хэд хэдэн гэрчилгээ байвал
+    эхнийхийг л ашиглана (x/crypto/ocsp-тэй ижил; бусдыг задлахгүй).
+  - Уншигчдыг Go-ийн сантай нэгтгэв: зөвхөн `FlateDecode` (`/Fl` товчлол Go-д уншигддаггүй); `/Filter`–`/DecodeParms`-ийн
+    хэлбэр Go-ийнхоор (нэр шүүлтүүрт параметрийн массив, эсвэл шүүлтүүрийн массивт ганц толь → predictor-гүй); xref stream-ийн
+    өгөгдөл дутуу, эсвэл `/Index`-ийн шаардах мөрүүдийн дунд PNG-Up биш (төрөл ≠ 2) / дутуу мөр → `PDF_INVALID` (Go
+    `pngUpReader`: "malformed PNG-Up encoding"; өмнө нь хагас хүснэгтээр үргэлжилдэг байв).
+  - Сөрөг / файлаас гадуурх офсет: `PdfLexer` сөрөг эхлэлээс `PdfException`; object stream-ийн `/First` + толгойн офсет
+    (long арифметик) өгөгдлөөс гадуур → алдаа (өмнө нь int-ийн хальж `ArrayIndexOutOfBounds`). Xref мөр
+    `-9223372036854775808 00000 n` (TS-д lexer гацдаг) Java-д шууд алгасагдана / татгалзана — тест хугацаагаар хязгаарлагдсан.
+  - `complete`: хуучин DSS stream-ийг Go шиг эхний 4 MiB хүртэл л задална (өмнө нь 64 MiB хүртэл бүтнээр — zlib bomb-той
+    хуучин DSS нь гарын үсэг зурсны дараа `SELF_VALIDATION_FAILED` болдог байв); Go-ийн уншигч setup дээр унадаг stream
+    (дэмжигдээгүй шүүлтүүр / predictor, жишээ нь `/Predictor 1`) `complete`-д `SELF_VALIDATION_FAILED`, `validatePdf`-д
+    `PDF_INVALID` (Go-той ижил; өмнө нь алгасдаг байв).
 - Хаана: `internal/{CrlScope,Ocsp}.java`, `pades/{Structure,PdfReader,PdfLexer,PdfObj,StreamGuard,Dss,Precheck,Ltv,Appearance,StampPlacement,EidPades}.java`,
   `pades/validate/{Revocation,Evaluate,DReader,Extract}.java`; README (en/mn/zh) хязгаарын хэсэг.
 - Шалгалт: тест `RevocationV16Test`, `DssGuardTest`, `StructureV16Test` (WorkLimit-ийн тархалт, predictor-ийн Go-тэй ижил

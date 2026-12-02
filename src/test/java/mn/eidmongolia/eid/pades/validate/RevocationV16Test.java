@@ -322,20 +322,22 @@ public class RevocationV16Test {
     }
 
     @Test
-    public void ocspWithTwoCertificatesRejected() {
+    public void ocspWithTwoCertificatesUsesTheFirst() {
         java.security.KeyPair rk = V16Pki.ec();
         Cert responder = V16Pki.cert("TEST ONLY responder", "TEST ONLY CA", rk, caKey.getPrivate(), 210, NB, "300101000000Z", V16Pki.leafKu(),
             V16Pki.ekuOcspSigning(), V16Pki.ocspNoCheck());
         byte[] one = V16Pki.ocsp(leaf, ca, "good", null, -1, "20261014030000Z", "20261021040000Z", "20261014030000Z", rk.getPrivate(), responder);
         assertNotNull(Revocation.parseOcsp(one, leaf.serial, ca));
-        // the same response with the CA certificate appended to certs: x/crypto/ocsp rejects it
+        // The same response with the CA certificate appended to certs (a responder embedding its chain): x/crypto/ocsp
+        // (ocsp.go:554-563) accepts it and uses only the first certificate — the delegated responder.
         byte[] two = withSecondCert(one);
-        try {
-            Revocation.parseOcsp(two, leaf.serial, ca);
-            org.junit.Assert.fail("two embedded certificates accepted");
-        } catch (RuntimeException expected) {
-            // ok
-        }
+        Revocation.OcspResp r = Revocation.parseOcsp(two, leaf.serial, ca);
+        assertEquals("good", r.status);
+        assertTrue(java.util.Arrays.equals(responder.raw, r.certificate.raw));
+        assertTrue(Revocation.ocspResponderOk(r, ca));
+        // the LTV collector's parser too
+        mn.eidmongolia.eid.internal.Ocsp.Response lr = mn.eidmongolia.eid.internal.Ocsp.parseForCert(two, leaf, ca);
+        assertTrue(java.util.Arrays.equals(responder.raw, lr.certificate.raw));
     }
 
     /** [der] (an OCSPResponse whose BasicOCSPResponse has [0] certs) with [ca] appended to the certs. */

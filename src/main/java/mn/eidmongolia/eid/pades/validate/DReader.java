@@ -24,8 +24,18 @@ import java.util.zip.Inflater;
  * streams cached so one stream is never inflated once per member object.
  */
 final class DReader {
-    static final class PdfError extends RuntimeException {
+    static class PdfError extends RuntimeException {
         PdfError(String m) {
+            super(m);
+        }
+    }
+
+    /**
+     * Where the Go library panics while setting a stream reader up (pdf read.go Value.Reader / applyFilter, v0.1.4
+     * :956-1000) — extraction then fails (PDF_INVALID) instead of skipping the stream ({@link #readerSetup}).
+     */
+    static final class SetupError extends PdfError {
+        SetupError(String m) {
             super(m);
         }
     }
@@ -541,6 +551,47 @@ final class DReader {
 
         byte[] rawString() {
             return data instanceof PStr ? ((PStr) data).b : new byte[0];
+        }
+
+        /**
+         * Go Value.Reader's setup, without reading the data: /Filter null, a name or an array (else panic); each filter
+         * FlateDecode; the first filter's zlib header (2 bytes within /Length) valid without a preset dictionary
+         * (zlib.NewReader); a /Predictor (Go's /Filter–/DecodeParms shape: a name filter gets /DecodeParms, an array
+         * filter /DecodeParms[i]) null or 12. Failure → {@link SetupError}. A later filter's header is read from decoded
+         * data in Go; it is not pre-checked here (left to the read, an ordinary error).
+         */
+        void readerSetup() {
+            if (!(data instanceof PStream)) throw new SetupError("stream not present");
+            Value filter = key("Filter");
+            Value param = key("DecodeParms");
+            switch (filter.kind()) {
+                case "null":
+                    return;
+                case "name":
+                    setupFilter(filter.name(), true, param);
+                    return;
+                case "array":
+                    for (int i = 0; i < filter.len(); i++) setupFilter(filter.index(i).name(), i == 0, param.index(i));
+                    return;
+                default:
+                    throw new SetupError("unsupported filter");
+            }
+        }
+
+        private void setupFilter(String name, boolean first, Value param) {
+            if (!name.equals("FlateDecode")) throw new SetupError("unknown filter " + name);
+            if (first) {
+                long n = key("Length").int64();
+                int off = ((PStream) data).offset;
+                if (n < 2 || (long) off + 2 > bytes.length) throw new SetupError("zlib: no header");
+                int cmf = bytes[off] & 0xff;
+                int flg = bytes[off + 1] & 0xff;
+                if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20) != 0) {
+                    throw new SetupError("zlib: invalid header");
+                }
+            }
+            Value pred = param.key("Predictor");
+            if (!pred.kind().equals("null") && !(pred.kind().equals("int") && pred.int64() == 12)) throw new SetupError("unknown predictor");
         }
 
         /** {@link DReader#unsafeStream} of this value. */

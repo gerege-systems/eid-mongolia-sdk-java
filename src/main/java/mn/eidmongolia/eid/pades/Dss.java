@@ -1,7 +1,6 @@
 package mn.eidmongolia.eid.pades;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -51,11 +50,12 @@ final class Dss {
                 // /Filter or /DecodeParms, a predictor, an oversized indirect /Length): the old reference stays, its
                 // content is not recognised — an equal new item is written again (Go core.AppendDSS).
                 if (v instanceof PdfObj.Stream && !guard.unsafe(v)) {
+                    // Go: io.ReadAll(io.LimitReader(e.Reader(), maxDSSStream)) — at most 4 MiB decoded (a larger stream
+                    // is recognised by its first 4 MiB, never inflated whole); a setup panic (unsupported filter /
+                    // predictor, e.g. /Predictor 1, which the guard lets through) fails AppendDSS; a read error skips.
                     try {
-                        byte[] data = rd.decodedStream(v);
-                        if (data.length > MAX_DSS_STREAM) data = Arrays.copyOf(data, MAX_DSS_STREAM);
-                        known.put(Text.hex(Cms.sha256(data)), ref);
-                    } catch (PdfReader.WorkLimit x) {
+                        known.put(Text.hex(Cms.sha256(rd.readPrefix(v, MAX_DSS_STREAM))), ref);
+                    } catch (PdfReader.WorkLimit | PdfReader.Unsupported x) {
                         throw x;
                     } catch (Exception x) {
                         // not reusable

@@ -20,6 +20,18 @@ import mn.eidmongolia.eid.internal.Text;
  */
 final class PdfReader {
     /** Offset entry ([stream] < 0) or compressed entry (object [index] of object stream [stream]). */
+    /**
+     * Where the Go library panics while setting a stream reader up (pdf read.go Value.Reader / applyFilter, v0.1.4
+     * :956-1000): /Filter neither null, a name nor an array; a filter other than FlateDecode; a zlib header that does not
+     * read (zlib.NewReader); a /Predictor present but not 12. A read error AFTER the setup (corrupt or truncated data) is
+     * an ordinary {@link PdfException}. Callers that skip unreadable data (Go: {@code err != nil}) must not skip this.
+     */
+    static final class Unsupported extends PdfException {
+        Unsupported(String m) {
+            super(m);
+        }
+    }
+
     /** This reader's work limit was exceeded ({@link #MAX_WORK}) — the operation fails (PDF_INVALID). */
     static final class WorkLimit extends PdfException {
         WorkLimit() {
@@ -254,7 +266,6 @@ final class PdfReader {
             throw new PdfException("xref stream expected");
         }
         PdfDict d = ((PdfObj.Stream) obj).d();
-        byte[] raw = bare.decodedStream(obj);
         List<PdfObj> wa = d.get("W").array();
         Long size = d.get("Size").asLong();
         List<Integer> w = null;
@@ -282,6 +293,10 @@ final class PdfReader {
         if (index.size() % 2 != 0) index.remove(index.size() - 1);
         int rowLen = w.get(0) + w.get(1) + w.get(2);
         if (rowLen <= 0) throw new PdfException("bad xref stream /W");
+        long need = 0;
+        for (int pair = 0; pair < index.size(); pair += 2) need += (long) rowLen * Math.max(0, index.get(pair + 1));
+        // Go reads exactly the rows /Index names (pdf read.go:416-420): a malformed PNG-Up row within them is an error.
+        byte[] raw = bare.decodedStream(obj, need);
         Map<Integer, XrefEntry> out = new HashMap<>();
         Set<Integer> hidden = new HashSet<>();
         int[] p = {0};
@@ -289,7 +304,9 @@ final class PdfReader {
             int start = index.get(pair);
             int count = index.get(pair + 1);
             for (int k = 0; k < count; k++) {
-                if (p[0] + rowLen > raw.length) break;
+                // Go readXrefStreamData (pdf read.go:416-420): io.ReadFull of every row the /Index names — short data
+                // fails the reader instead of a partial table.
+                if (p[0] + rowLen > raw.length) throw new PdfException("error reading xref stream: EOF");
                 int type = field(raw, p, w.get(0), 1);
                 int f2 = field(raw, p, w.get(1), 0);
                 int f3 = field(raw, p, w.get(2), 0);
@@ -352,15 +369,16 @@ final class PdfReader {
      * The FlateDecode predictor exactly as the Go library (gerege-systems/pdf applyFilter, pngUpReader) and this SDK's
      * validator reader (DReader.applyFilter) apply it, so every reader resolves the same xref / object-stream bytes:
      * /Predictor absent or null → none; /Predictor 12 → PNG Up over rows of 1 + /Columns bytes (/Colors and
-     * /BitsPerComponent ignored, as Go does), stopping at the first row whose tag is not 2; any other /Predictor (1 included)
+     * /BitsPerComponent ignored, as Go does); a row whose tag is not 2, or a trailing partial row, is an error when the
+     * caller needs bytes from it on ([need]; Go pngUpReader), else the prefix before it; any other /Predictor (1 included)
      * → PdfException (Go panics → PDF_INVALID). /Columns: a direct integer (else 0), 0…the data length (no allocation beyond
      * the data; the structure pre-check caps it at 2^20, xref streams 64). Before corpus v16 this reader also applied
      * /Colors, /BitsPerComponent and every PNG row type — another xref table than Go's for `/Colors 2`.
      */
-    private static byte[] unpredict(byte[] data, PdfDict p) {
+    private static byte[] unpredict(byte[] data, PdfDict p, long need) {
         PdfObj pr = p.get("Predictor");
         if (pr.isNull()) return data;
-        if (!(pr instanceof PdfObj.Int) || ((PdfObj.Int) pr).v() != 12) throw new PdfException("unsupported predictor");
+        if (!(pr instanceof PdfObj.Int) || ((PdfObj.Int) pr).v() != 12) throw new Unsupported("unsupported predictor");
         PdfObj cl = p.get("Columns");
         long columns = cl instanceof PdfObj.Int ? ((PdfObj.Int) cl).v() : 0;
         if (columns < 0 || columns > data.length) throw new PdfException("bad Columns");
@@ -369,10 +387,17 @@ final class PdfReader {
         int rows = data.length / row;
         byte[] res = new byte[(int) (rows * columns)];
         for (int r = 0; r < rows; r++) {
-            if (data[r * row] != 2) return Arrays.copyOf(res, (int) (r * columns));
+            if (data[r * row] != 2) {
+                // Go pngUpReader.Read (pdf read.go:1029-1030): "malformed PNG-Up encoding" — an error for a reader that
+                // needs bytes at or past this row; the decoded prefix stays readable before it.
+                if (r * columns < need) throw new PdfException("malformed PNG-Up encoding");
+                return Arrays.copyOf(res, (int) (r * columns));
+            }
             for (int i = 0; i < row; i++) hist[i] = (byte) (hist[i] + data[r * row + i]);
             System.arraycopy(hist, 1, res, (int) (r * columns), (int) columns);
         }
+        // a trailing partial row: io.ReadFull → ErrUnexpectedEOF (read.go:1025-1027)
+        if (data.length % row != 0 && res.length < need) throw new PdfException("PNG-Up: unexpected EOF");
         return res;
     }
 
@@ -533,41 +558,119 @@ final class PdfReader {
                 Integer o = PdfLexer.toInt(w2);
                 offsets.add(new int[] {oid == null ? 0 : oid, o == null ? 0 : o});
             }
+            if (first < 0 || first > data.length) throw new PdfException("bad object stream /First " + stm);
             entry = new ObjStm((int) (long) first, offsets, data);
             objStmCache.put(stm, entry);
         }
         if (index < 0 || index >= entry.offsets.size() || entry.offsets.get(index)[0] != id) {
             throw new PdfException("object " + id + " not in object stream " + stm);
         }
-        return new PdfLexer(entry.data, entry.first + entry.offsets.get(index)[1]).parseObject();
+        // /First + the header offset in long arithmetic: a negative or past-the-data position is an error (no int wrap)
+        long at = (long) entry.first + entry.offsets.get(index)[1];
+        if (at < 0 || at >= entry.data.length) throw new PdfException("object " + id + " offset out of object stream " + stm);
+        return new PdfLexer(entry.data, (int) at).parseObject();
+    }
+
+    /** The stream's filters (resolved) — Go Value.Reader's switch on /Filter's kind. */
+    private List<PdfObj> filters(PdfObj.Stream st) {
+        PdfObj f = resolve(st.d().get("Filter"));
+        if (f.isNull()) return Collections.emptyList();
+        if (f instanceof PdfObj.Name) return Collections.singletonList(f);
+        if (f instanceof PdfObj.Arr) return ((PdfObj.Arr) f).items();
+        throw new Unsupported("unsupported /Filter");
+    }
+
+    /**
+     * The parameter dictionary of filter [i] exactly as Go passes it: a single-name /Filter gets /DecodeParms itself, an
+     * array /Filter gets /DecodeParms[i] — and Key / Index on the other shape is null (a name filter with an ARRAY of
+     * parameters, or a filter array with ONE dictionary, has no predictor). null = no parameters.
+     */
+    private PdfDict param(PdfObj.Stream st, boolean arrayFilter, int i) {
+        PdfObj pa = resolve(st.d().get("DecodeParms"));
+        if (!arrayFilter) return pa instanceof PdfObj.Arr ? null : pa.dict();
+        if (!(pa instanceof PdfObj.Arr)) return null;
+        List<PdfObj> items = ((PdfObj.Arr) pa).items();
+        return i < items.size() ? resolve(items.get(i)).dict() : null;
+    }
+
+    /** Go applyFilter's setup for one filter: FlateDecode only; zlib.NewReader's header checks; /Predictor null or 12. */
+    private static void filterSetup(String name, byte[] input, PdfDict param) {
+        if (!"FlateDecode".equals(name)) throw new Unsupported("unknown filter " + name);
+        if (input.length < 2) throw new Unsupported("zlib: no header");
+        int cmf = input[0] & 0xff;
+        int flg = input[1] & 0xff;
+        if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0) throw new Unsupported("zlib: invalid header");
+        if ((flg & 0x20) != 0) throw new Unsupported("zlib: invalid dictionary");
+        if (param == null) return;
+        PdfObj pr = param.get("Predictor");
+        if (!pr.isNull() && !(pr instanceof PdfObj.Int && ((PdfObj.Int) pr).v() == 12)) throw new Unsupported("unsupported predictor");
+    }
+
+    /**
+     * Go {@code io.ReadAll(io.LimitReader(v.Reader(), limit))} (core.AppendDSS's old-DSS re-read): at most [limit] decoded
+     * bytes — the last filter is inflated only that far, so a stream that decodes to more is read as its first [limit]
+     * bytes, not inflated whole. Setup failures → {@link Unsupported} (Go panics); data that ends early, is corrupt or fails
+     * its checksum before [limit] bytes → {@link PdfException} (Go: a read error).
+     */
+    byte[] readPrefix(PdfObj s, int limit) {
+        if (!(s instanceof PdfObj.Stream)) throw new Unsupported("stream not present");
+        PdfObj.Stream st = (PdfObj.Stream) s;
+        List<PdfObj> fs = filters(st);
+        boolean arrayFilter = resolve(st.d().get("Filter")) instanceof PdfObj.Arr;
+        charge((long) st.end() - st.start());
+        byte[] data = Arrays.copyOfRange(bytes, st.start(), st.end());
+        for (int i = 0; i < fs.size(); i++) {
+            PdfDict pd = param(st, arrayFilter, i);
+            filterSetup(fs.get(i).name(), data, pd);
+            boolean predicted = pd != null && !pd.get("Predictor").isNull();
+            data = i == fs.size() - 1 && !predicted ? inflateExact(data, limit) : inflate(data);
+            charge(data.length);
+            if (predicted) data = unpredict(data, pd, limit);
+        }
+        return data.length > limit ? Arrays.copyOf(data, limit) : data;
+    }
+
+    /** zlib inflate of [input] to its end or to [limit] output bytes (then stop); truncated / corrupt → PdfException. */
+    private static byte[] inflateExact(byte[] input, int limit) {
+        Inflater inf = new Inflater();
+        try {
+            inf.setInput(input);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[64 << 10];
+            while (!inf.finished()) {
+                int n = inf.inflate(buf, 0, Math.min(buf.length, limit - out.size() + 1));
+                if (n == 0 && (inf.needsInput() || inf.needsDictionary())) throw new PdfException("FlateDecode: unexpected EOF");
+                out.write(buf, 0, n);
+                if (out.size() >= limit) return Arrays.copyOf(out.toByteArray(), limit);
+            }
+            return out.toByteArray();
+        } catch (DataFormatException e) {
+            throw new PdfException("FlateDecode failed");
+        } finally {
+            inf.end();
+        }
     }
 
     /** Decoded data of a stream (FlateDecode with PNG predictors, or unfiltered). */
     byte[] decodedStream(PdfObj s) {
+        return decodedStream(s, 0);
+    }
+
+    /** {@link #decodedStream(PdfObj)}; a malformed PNG-Up row within the first [need] decoded bytes is an error. */
+    byte[] decodedStream(PdfObj s, long need) {
         if (!(s instanceof PdfObj.Stream)) throw new PdfException("not a stream");
         PdfObj.Stream st = (PdfObj.Stream) s;
         charge((long) st.end() - st.start());
         byte[] data = Arrays.copyOfRange(bytes, st.start(), st.end());
-        PdfObj f = resolve(st.d().get("Filter"));
-        List<PdfObj> filters;
-        if (f.isNull()) filters = Collections.emptyList();
-        else if (f instanceof PdfObj.Name) filters = Collections.singletonList(f);
-        else if (f instanceof PdfObj.Arr) filters = ((PdfObj.Arr) f).items();
-        else throw new PdfException("bad /Filter");
-        PdfObj pa = resolve(st.d().get("DecodeParms"));
-        List<PdfObj> parms;
-        if (pa instanceof PdfObj.Arr) parms = ((PdfObj.Arr) pa).items();
-        else if (pa instanceof PdfObj.Dict) parms = Collections.singletonList(pa);
-        else parms = Collections.emptyList();
-        for (int i = 0; i < filters.size(); i++) {
-            String fn = filters.get(i).name();
-            if (!"FlateDecode".equals(fn) && !"Fl".equals(fn)) throw new PdfException("unsupported filter " + fn);
+        List<PdfObj> fs = filters(st);
+        boolean arrayFilter = resolve(st.d().get("Filter")) instanceof PdfObj.Arr;
+        // Go's library: FlateDecode only (not the /Fl abbreviation), parameters by Go's /Filter–/DecodeParms shape rule.
+        for (int i = 0; i < fs.size(); i++) {
+            PdfDict pd = param(st, arrayFilter, i);
+            filterSetup(fs.get(i).name(), data, pd);
             data = inflate(data);
             charge(data.length);
-            if (i < parms.size()) {
-                PdfDict pd = resolve(parms.get(i)).dict();
-                if (pd != null) data = unpredict(data, pd);
-            }
+            if (pd != null && !pd.get("Predictor").isNull()) data = unpredict(data, pd, i == fs.size() - 1 ? need : Long.MAX_VALUE);
         }
         return data;
     }
