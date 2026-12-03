@@ -5,8 +5,8 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * The validation report of {@code EidPades.validatePdf} — the CA's {@code /v3/validate/pdf} JSON (Go
- * {@code pades.PDFReport}, TS {@code PdfReport}) without the CA-registry fields ({@code session_id}, {@code doc_id},
+ * The validation report of {@code EidPades.validatePdf} — the same JSON as Go
+ * {@code pades.PDFReport} and TS {@code PdfReport}, without the eID-registry fields ({@code session_id}, {@code doc_id},
  * {@code on_behalf_of_*}, {@code stamp_lookup}). {@link #toJson()} writes the same JSON the Go and TS SDKs write
  * (snake_case, Go field order, omitted optional fields).
  */

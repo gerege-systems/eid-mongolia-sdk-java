@@ -348,7 +348,7 @@ PdfSignatureRegistered reg = eid.seal().registerSealedPdf("NTRMN-1234567", seale
 PdfReport r = EidPades.validatePdf(pdf, ValidatePdfOptions.DEFAULT);   // mn.eidmongolia.eid.pades.validate
 r.indication();                       // "valid" | "invalid" | "indeterminate"
 r.signatures().get(0).problems();     // ["revoked"]、["modified_after_signing"] …
-String json = r.toJson();             // 与 CA 的 /v3/validate/pdf 相同的 JSON（与 Go / TS SDK 一致）
+String json = r.toJson();             // 与 Go / TS SDK 相同的 JSON
 ```
 
 移植自 Go `pades.ValidatePDF` / TS `validatePdf`：ByteRange / messageDigest、CMS 签名（RSA PKCS#1 / ECDSA）、

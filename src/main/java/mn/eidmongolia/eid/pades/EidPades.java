@@ -222,7 +222,7 @@ public final class EidPades {
 
     /**
      * Validates every PAdES/CMS signature of a signed or sealed PDF locally (Go {@code pades.ValidatePDF}, TS
-     * {@code validatePdf}; the same rules and JSON report as the CA's {@code /v3/validate/pdf}): ByteRange / messageDigest
+     * {@code validatePdf}; the same rules and JSON report): ByteRange / messageDigest
      * integrity, the CMS signature, the chain to the national root, key usage, validity, RFC 3161 timestamp, revisions
      * after the signature (modified_after_signing; visible stamps per APPEARANCE_SPEC §5), revocation (DSS, and online
      * OCSP/CRL unless {@code offline}), LTV and the certificate level. Blocking network I/O unless offline.
