@@ -353,7 +353,7 @@ PdfSignatureRegistered reg = eid.seal().registerSealedPdf("NTRMN-1234567", seale
 PdfReport r = EidPades.validatePdf(pdf, ValidatePdfOptions.DEFAULT);   // mn.eidmongolia.eid.pades.validate
 r.indication();                       // "valid" | "invalid" | "indeterminate"
 r.signatures().get(0).problems();     // ["revoked"], ["modified_after_signing"] …
-String json = r.toJson();             // CA-ийн /v3/validate/pdf-тэй ижил JSON (Go / TS SDK-тэй ижил)
+String json = r.toJson();             // Go / TS SDK-тэй ижил JSON
 ```
 
 Go `pades.ValidatePDF` / TS `validatePdf`-ийн порт: ByteRange / messageDigest, CMS гарын үсэг (RSA PKCS#1 / ECDSA),

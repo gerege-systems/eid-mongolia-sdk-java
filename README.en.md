@@ -355,7 +355,7 @@ the `POST /seal/{orgEtsi}/registrations` body (also for a QR-less seal); `regist
 PdfReport r = EidPades.validatePdf(pdf, ValidatePdfOptions.DEFAULT);   // mn.eidmongolia.eid.pades.validate
 r.indication();                       // "valid" | "invalid" | "indeterminate"
 r.signatures().get(0).problems();     // ["revoked"], ["modified_after_signing"] …
-String json = r.toJson();             // the CA's /v3/validate/pdf JSON (same as the Go / TS SDKs)
+String json = r.toJson();             // the same JSON as the Go / TS SDKs
 ```
 
 A port of Go `pades.ValidatePDF` / TS `validatePdf`: ByteRange / messageDigest, the CMS signature (RSA PKCS#1 / ECDSA),
