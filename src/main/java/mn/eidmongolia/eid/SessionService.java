@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Session polling ({@link EidClient#session()}, Go {@code SessionService}, TS {@code SessionApi}). The RP-API long-polls
@@ -25,12 +26,18 @@ public final class SessionService {
      */
     public static final Duration WAIT_GRACE = Duration.ofSeconds(15);
 
+    /** Backoff after a temporary poll error: min(5 s, 0.5 s·2^(n−1)), jittered into [d/2, d] (Go / TS / .NET identical). */
+    private static final Duration POLL_RETRY_BASE = Duration.ofMillis(500);
+    private static final Duration POLL_RETRY_MAX = Duration.ofSeconds(5);
+
     private final RpHttp http;
     private final Clock clock;
+    private final DeviceLink.Sleeper sleeper;
 
-    SessionService(RpHttp http, Clock clock) {
+    SessionService(RpHttp http, Clock clock, DeviceLink.Sleeper sleeper) {
         this.http = http;
         this.clock = clock;
+        this.sleeper = sleeper;
     }
 
     /**
@@ -52,6 +59,12 @@ public final class SessionService {
      * {@link #requireOk}. A non-OK COMPLETE result is returned as is (the validator / {@link #requireOk} turn it into
      * {@link EidException.SessionFailed}).
      *
+     * <p>A cut long-poll (CA HA: the instance behind the connection changes) — {@link EidException.Network} (network
+     * error, timeout) or an HTTP 5xx {@link EidException.Http} — is polled again after an exponential backoff with jitter
+     * (0.5 s up to 5 s); when the next wait would reach the deadline the last error is thrown. 4xx (404 session not
+     * found, 401/403, 400) and every other error are thrown without a retry. {@link Thread#interrupt()} ends the wait
+     * ({@link EidException.Network#cancelled()}).
+     *
      * @param options null = defaults
      */
     public SessionResult waitForResult(String sessionId, WaitOptions options) {
@@ -62,15 +75,45 @@ public final class SessionService {
         running.keys.add("state");
         running.values.add(SessionResult.STATE_RUNNING);
         SessionResult last = parse(running, "");
+        int failures = 0;
         while (true) {
             Duration remaining = Duration.between(clock.instant(), deadline);
             if (remaining.isZero() || remaining.isNegative()) return last;
             Duration p = poll.compareTo(remaining) < 0 ? poll : remaining;
             if (p.compareTo(Duration.ofSeconds(1)) < 0) p = Duration.ofSeconds(1);
-            SessionResult r = poll(sessionId, p);
+            SessionResult r;
+            try {
+                r = poll(sessionId, p);
+            } catch (EidException e) {
+                if (!retryablePollError(e)) throw e;
+                Duration wait = pollBackoff(++failures);
+                if (Duration.between(clock.instant(), deadline).compareTo(wait) <= 0) throw e;
+                try {
+                    sleeper.sleep(wait);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new EidException.Network("GET /session/…", false, true, ie);
+                }
+                continue;
+            }
+            failures = 0;
             last = r;
             if (SessionResult.STATE_COMPLETE.equals(r.state())) return r;
         }
+    }
+
+    /** A temporary long-poll error: network / timeout (not an interrupt) or HTTP 5xx (502/503/504 — the CA's HA switch). */
+    static boolean retryablePollError(EidException e) {
+        if (e instanceof EidException.Network) return !((EidException.Network) e).cancelled();
+        return e instanceof EidException.Http && e.status() >= 500;
+    }
+
+    /** The wait after the n-th consecutive poll error: d = min(5 s, 0.5 s·2^(n−1)), jittered into [d/2, d]. */
+    static Duration pollBackoff(int n) {
+        Duration d = n >= 5 ? POLL_RETRY_MAX : POLL_RETRY_BASE.multipliedBy(1L << (n - 1));
+        if (d.compareTo(POLL_RETRY_MAX) > 0) d = POLL_RETRY_MAX;
+        long half = d.toNanos() / 2;
+        return Duration.ofNanos(half + ThreadLocalRandom.current().nextLong(half + 1));
     }
 
     /** waitForResult's deadline: maxWait &gt; expiresAt &gt; discovery sessionTtl &gt; {@link #DEFAULT_MAX_WAIT} (Go {@code waitDeadline}). */

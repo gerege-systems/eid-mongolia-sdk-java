@@ -77,10 +77,10 @@ public final class EidClient {
         Clock clock = b.clock == null ? Clock.systemUTC() : b.clock;
         this.auth = new AuthService(http, credentials, defaultCertificateLevel, clock);
         this.sign = new SignService(http, credentials, defaultCertificateLevel, signSessionTtl, clock);
-        this.session = new SessionService(http, clock);
+        DeviceLink.Sleeper sleeper = b.sleeper != null ? b.sleeper : d -> Thread.sleep(d.toMillis(), d.toNanosPart() % 1_000_000);
+        this.session = new SessionService(http, clock, sleeper);
         this.pdf = new PdfService(http, pdfTimeout);
         this.validator = new ResponseValidator(b.trust, clock);
-        DeviceLink.Sleeper sleeper = b.sleeper != null ? b.sleeper : d -> Thread.sleep(d.toMillis(), d.toNanosPart() % 1_000_000);
         this.organization = new OrganizationService(http);
         this.person = new PersonService(http);
         this.seal = new SealService(http, clock, sleeper, pdfTimeout);
@@ -363,7 +363,7 @@ public final class EidClient {
             return this;
         }
 
-        /** The seal waits' sleep (tests). null = Thread.sleep. */
+        /** The seal waits' and the session long-poll retry's sleep (tests). null = Thread.sleep. */
         Builder sleeper(DeviceLink.Sleeper v) {
             sleeper = v;
             return this;
