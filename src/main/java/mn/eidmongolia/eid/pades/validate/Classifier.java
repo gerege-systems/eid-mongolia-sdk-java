@@ -277,6 +277,17 @@ final class Classifier {
                     int c = fin.b[i] & 0xff;
                     if (c == 0 || c == '%') throw fail();
                 }
+                // Hybrid section (docs/specs/hybrid-xref.md §R5): its stream is a new object after the range too
+                // (pointing at an older xref stream inside the range would restore the rows it hid), parsed strictly.
+                // Our signers (digitorus, mobile PdfIncremental, this SDK) never write /XRefStm → not in own.
+                if (s.stmStart != 0) {
+                    if (own || s.stmStart < end) throw fail();
+                    PdfParser sp = fin.parser(s.stmStart);
+                    sp.strict = true;
+                    sp.indirect(null);
+                    spans.add(new int[] {s.stmStart, s.stmEnd});
+                    keys.add("XRefStm");
+                }
             } else {
                 keys.addAll(List.of("Type", "W", "Index", "Length", "Filter", "DecodeParms"));
                 PdfParser sp = fin.parser(s.start);
@@ -295,7 +306,7 @@ final class Classifier {
                     if (e.off < end || e.off >= fin.len) throw fail();
                     int c = fin.b[(int) e.off] & 0xff;
                     if (c < '0' || c > '9') throw fail();
-                    if (e.off == s.start) {
+                    if (e.off == s.start || (s.stmStart != 0 && e.off == s.stmStart)) { // the xref stream lists itself
                         infra.add(num);
                         xrefSelf.add(num);
                         continue;

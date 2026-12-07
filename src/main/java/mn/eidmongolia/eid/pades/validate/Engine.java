@@ -53,6 +53,20 @@ public final class Engine {
         return new ValidatePdfException(ValidatePdfException.PDF_INVALID, "the PDF does not parse");
     }
 
+    /**
+     * INTERNAL (see the class comment): the validator's xref view of the whole document opens — the /Prev chain, the
+     * hybrid /XRefStm rules (ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4), /Size, /Encrypt. The PAdES writer's
+     * reader refuses a hybrid file otherwise, so it never signs one the validator then rejects.
+     */
+    public static boolean xrefViewOk(byte[] doc) {
+        try {
+            PdfView.open(doc, doc.length, new PdfObjects.PdfBudget());
+            return true;
+        } catch (RuntimeException | StackOverflowError e) {
+            return false;
+        }
+    }
+
     /** INTERNAL entry point (see the class comment). */
     public static PdfReport run(byte[] pdf, ValidatePdfOptions opts, PadesSupport support, EidPadesTransport defaultTransport) {
         if (pdf.length > Extract.MAX_PDF_BYTES) throw new ValidatePdfException(ValidatePdfException.PDF_TOO_LARGE, "PDF larger than 10 MiB");
