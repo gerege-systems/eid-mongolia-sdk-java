@@ -61,6 +61,7 @@ public class HybridXrefTest {
         SHA256.put("28-hybrid-objstm-gen1.pdf", "603b415c262d3a2ea78995755dd8f67262be630c625d327f0a4d9d9f06a29e46");
         SHA256.put("29-hybrid-stm-indirect-length.pdf", "fb0a36c9fbbb29b49936fa932f2a8f9f1606e31519dd4d119189efee38d829e6");
         SHA256.put("30-plain-size-real.pdf", "dad81aca7ec9a27b1066fee9a16d2f6d3cec232344ab1a87707f4f32976b536c");
+        SHA256.put("31-hybrid-stm-predictor-colors2-bpc16.pdf", "5d7a69495a2faa6c13e821d21fdd98ca51769950e1eaeb55bfacdae173ead4f1");
     }
 
     static byte[] fixture(String name) {

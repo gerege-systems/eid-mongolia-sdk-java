@@ -21,7 +21,7 @@
 - **Хаана:** `pades/validate/PdfView.java` (`hybrid`, `xrefStream`, `open`, `section`, `objStm`), `PdfObjects.java`
   (`XrefSection`), `Classifier.java` (`structure`, `catalog`), `Engine.java` (`xref`), `DReader.java` (`hybridXref`),
   `pades/PdfReader.java` (`open`, `validatorXref`); тест `validate/HybridXrefTest.java`, `HybridXrefReaderTest.java`,
-  `ParserHardeningTest.java`, `PageTreeTest.java` (шинэ хүснэгтийн free мөр хуучныг нууна, үл мэдэх төрөл татгалзана), `StructureV16Test.java` (`/Colors 2` predictor-той xref stream татгалзана); fixture `src/test/resources/hybrid-xref/` 01–30 (байт-ижил, `SOURCE` = reference commit).
+  `ParserHardeningTest.java`, `PageTreeTest.java` (шинэ хүснэгтийн free мөр хуучныг нууна, үл мэдэх төрөл татгалзана), `StructureV16Test.java` (`/Colors 2` predictor-той xref stream татгалзана); fixture `src/test/resources/hybrid-xref/` 01–31 (31 — R9 predictor: validator ба signer татгалзана; байт-ижил, `SOURCE` = reference commit).
 - **Шалгасан:** PR-ийн CI (`./gradlew build`): fixture бүрийн README-ийн дүн (validator open/reject, 02 broad+own
   signatures-only, 07/08 бүх профайлд өөрчлөлт, 28 объект 5 уншигдахгүй), reader 01/02/04/07/24/28-ийг нээж бусдыг
   татгалзана, 01 дээр бичсэн revision validator-т нээгдэнэ. Локалд build/test ажиллуулаагүй.

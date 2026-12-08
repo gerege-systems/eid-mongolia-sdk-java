@@ -68,6 +68,7 @@ public class HybridXrefReaderTest {
         m.put("28-hybrid-objstm-gen1.pdf", true);
         m.put("29-hybrid-stm-indirect-length.pdf", false);
         m.put("30-plain-size-real.pdf", false);
+        m.put("31-hybrid-stm-predictor-colors2-bpc16.pdf", false);
         return m;
     }
 
