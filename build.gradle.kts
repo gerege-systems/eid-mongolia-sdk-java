@@ -8,7 +8,7 @@ plugins {
 
 group = "com.github.gerege-systems"
 // JitPack sets VERSION to the git tag; the release workflow does the same. Without it: the version being prepared.
-version = System.getenv("VERSION") ?: "0.4.1"
+version = System.getenv("VERSION") ?: "0.5.0"
 
 java {
     withSourcesJar()
