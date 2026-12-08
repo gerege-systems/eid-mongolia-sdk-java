@@ -304,17 +304,25 @@ public class PageTreeTest {
         return PdfReader.open(xrefStreamsDoc(type, f2)).obj(new PdfRef(5, 0));
     }
 
-    /** Go reader: a newer xref-stream row marking an object free (type 0) or at offset 0 hides the older entry (null); an unknown type leaves it. */
+    /**
+     * A newer xref-stream row marking an object free (type 0) or at offset 0 hides the older entry (null); an unknown row
+     * type is refused (ca-eidmongolia-mn docs/specs/hybrid-xref.md R1: the reader reads the xref like the validator).
+     */
     @Test
     public void newerFreeXrefStreamEntryHidesOlder() {
         assertTrue("type 0 (free)", object5(0, 0).isNull());
         assertTrue("type 1 at offset 0", object5(1, 0).isNull());
-        assertArrayEquals("unknown type: the older entry stays", latin1("old"), ((PdfObj.Str) object5(3, 0)).bytes());
+        try {
+            object5(3, 0);
+            fail("unknown row type read");
+        } catch (PdfException expected) {
+            // refused
+        }
     }
 
-    /** A classic table's free entry does not hide an older table's entry (Go fills it too). */
+    /** A newer classic table's free entry hides an older table's entry, as in the validator (hybrid-xref.md). */
     @Test
-    public void classicFreeEntryDoesNotHideOlder() {
+    public void classicFreeEntryHidesOlder() {
         StringBuilder s = new StringBuilder("%PDF-1.4\n");
         int o1 = s.length();
         s.append("1 0 obj\n<< /Type /Catalog >>\nendobj\n");
@@ -326,7 +334,7 @@ public class PageTreeTest {
         int xb = s.length();
         s.append("xref\n2 1\n0000000000 00001 f \ntrailer\n<< /Size 3 /Root 1 0 R /Prev ").append(xa).append(" >>\nstartxref\n").append(xb)
             .append("\n%%EOF\n");
-        assertArrayEquals(latin1("old"), ((PdfObj.Str) PdfReader.open(latin1(s.toString())).obj(new PdfRef(2, 0))).bytes());
+        assertTrue(PdfReader.open(latin1(s.toString())).obj(new PdfRef(2, 0)).isNull());
     }
 
     /** A flate stream listed 1 000 times in /Contents is copied and inflated once per scan; every use is still charged. */

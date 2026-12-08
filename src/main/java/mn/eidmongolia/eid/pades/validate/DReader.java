@@ -960,6 +960,7 @@ final class DReader {
         Object trailer0 = b.readObject();
         Map<String, Object> tr = asDict(trailer0);
         if (tr == null) throw new PdfError("malformed PDF: xref table not followed by trailer dictionary");
+        boolean hybrid = hasXRefStm(tr);
         Set<Long> seen = new HashSet<>();
         Object prevoff = tr.get("Prev");
         while (prevoff != null && prevoff != NULL) {
@@ -973,14 +974,46 @@ final class DReader {
             readXrefTableData(pb, table);
             Map<String, Object> t2 = asDict(pb.readObject());
             if (t2 == null) throw new PdfError("malformed PDF: xref Prev table not followed by trailer dictionary");
+            hybrid |= hasXRefStm(t2);
             prevoff = t2.get("Prev");
         }
         Long size = asLong(tr.get("Size"));
         if (size == null) throw new PdfError("malformed PDF: trailer missing /Size entry");
+        if (hybrid) table = hybridXref();
         if (size < table.size()) table = new ArrayList<>(table.subList(0, (int) Math.max(0, size)));
         this.xref = table;
         this.trailer = tr;
         this.trailerPtr = NO_PTR;
+    }
+
+    private static boolean hasXRefStm(Map<String, Object> trailer) {
+        Object x = trailer.get("XRefStm");
+        return x != null && x != NULL;
+    }
+
+    /**
+     * A hybrid-reference file (a classic trailer with /XRefStm, ISO 32000-1 §7.5.8.4): the cross-reference is the
+     * validator's own (PdfView — ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4, R8, the /Size rule), so the objects
+     * listed only in the /XRefStm stream are visible and a file the rules reject does not read (PDF_INVALID).
+     */
+    private List<Xref> hybridXref() {
+        PdfView v;
+        try {
+            v = PdfView.open(bytes, bytes.length, new PdfObjects.PdfBudget());
+        } catch (RuntimeException e) {
+            throw new PdfError("malformed PDF: hybrid cross-reference: " + e.getMessage());
+        }
+        List<Xref> table = new ArrayList<>();
+        for (Map.Entry<Integer, PdfObjects.XrefEnt> me : v.xref.entrySet()) {
+            int x = me.getKey();
+            PdfObjects.XrefEnt e = me.getValue();
+            if (e.kind != PdfObjects.ENT_USE && e.kind != PdfObjects.ENT_COMP) continue;
+            if (x >= MAX_XREF_IDS) continue; // ids beyond 2^21 ignored (no table growth), as table rows
+            while (table.size() <= x) table.add(null);
+            table.set(x, e.kind == PdfObjects.ENT_USE ? new Xref(new int[] {x, (int) e.gen}, false, NO_PTR, e.off)
+                : new Xref(new int[] {x, 0}, true, new int[] {(int) e.off, 0}, e.idx));
+        }
+        return table;
     }
 
     private void readXrefTableData(Lexer b, List<Xref> table) {

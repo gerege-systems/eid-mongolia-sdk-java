@@ -53,6 +53,29 @@ public final class Engine {
         return new ValidatePdfException(ValidatePdfException.PDF_INVALID, "the PDF does not parse");
     }
 
+    /**
+     * INTERNAL (see the class comment): the validator's merged cross-reference of the whole document (PdfView.open —
+     * ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4, R7, R8: /Prev chain, hybrid /XRefStm, duplicate rows, row
+     * bounds, object 0, the /Size rule, /Encrypt in any section). The PAdES writer's reader takes its xref from here, so
+     * it signs exactly the files the validator reads and sees the same objects. In-use ids only: id → {1, offset,
+     * generation} or {2, object stream number, index}. Throws IllegalArgumentException when the validator rejects it.
+     */
+    public static Map<Integer, long[]> xref(byte[] doc) {
+        PdfView v;
+        try {
+            v = PdfView.open(doc, doc.length, new PdfObjects.PdfBudget());
+        } catch (RuntimeException | StackOverflowError e) {
+            throw new IllegalArgumentException(e.getMessage());
+        }
+        Map<Integer, long[]> out = new HashMap<>();
+        for (Map.Entry<Integer, PdfObjects.XrefEnt> me : v.xref.entrySet()) {
+            PdfObjects.XrefEnt e = me.getValue();
+            if (e.kind == PdfObjects.ENT_USE) out.put(me.getKey(), new long[] {1, e.off, e.gen});
+            else if (e.kind == PdfObjects.ENT_COMP) out.put(me.getKey(), new long[] {2, e.off, e.idx});
+        }
+        return out;
+    }
+
     /** INTERNAL entry point (see the class comment). */
     public static PdfReport run(byte[] pdf, ValidatePdfOptions opts, PadesSupport support, EidPadesTransport defaultTransport) {
         if (pdf.length > Extract.MAX_PDF_BYTES) throw new ValidatePdfException(ValidatePdfException.PDF_TOO_LARGE, "PDF larger than 10 MiB");

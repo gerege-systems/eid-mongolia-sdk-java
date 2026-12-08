@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import mn.eidmongolia.eid.internal.Text;
+import mn.eidmongolia.eid.pades.validate.Engine;
 
 /**
  * Cross-reference structure of a PDF (classic tables, xref streams, hybrid files, object streams) + indirect object
@@ -189,9 +190,32 @@ final class PdfReader {
             offset = prev == null ? null : (int) (long) prev;
         }
         if (first == null) throw new PdfException("no xref");
+        // The objects come from the validator's own xref (ca-eidmongolia-mn docs/specs/hybrid-xref.md: the signer reader
+        // reads the xref exactly like the validator — hybrid /XRefStm R1–R4, duplicate rows, row bounds, object 0, the
+        // /Size rule, /Encrypt in any section, the startxref window). A file the validator rejects is never signed, and
+        // the writer sees the objects the validator sees. The walk above still gives the trailer and the section kind.
+        entries = validatorXref(data);
         PdfReader r = new PdfReader(data, version, first.dict, sx, first.isStream, entries);
         r.work = bare.work;
         return r;
+    }
+
+    /** {@link Engine#xref} as this reader's entries; a file the validator rejects is a {@link PdfException}. */
+    private static Map<Integer, XrefEntry> validatorXref(byte[] data) {
+        Map<Integer, long[]> v;
+        try {
+            v = Engine.xref(data);
+        } catch (IllegalArgumentException e) {
+            throw new PdfException("cross-reference not accepted by the validator: " + e.getMessage());
+        }
+        Map<Integer, XrefEntry> out = new HashMap<>();
+        for (Map.Entry<Integer, long[]> e : v.entrySet()) {
+            long[] x = e.getValue();
+            // An offset past the file (a stream row) fails when read, like the validator's get().
+            out.put(e.getKey(), x[0] == 1 ? XrefEntry.offset((int) Math.min(x[1], Integer.MAX_VALUE), (int) x[2])
+                : XrefEntry.inStream((int) x[1], (int) x[2]));
+        }
+        return out;
     }
 
     static String headerVersion(byte[] b) {
