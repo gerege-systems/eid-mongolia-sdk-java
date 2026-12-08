@@ -2,6 +2,21 @@
 
 Бүх өөрчлөлт `changelog.d/`-ээр орж, release бүрд энд нэгтгэгдэнэ.
 
+## 0.6.0 — 2026-12-08
+
+Minor release (breaking in 0.x): `EidClient.share()` / `shareInfo()` and the share types are removed — the CA removed `POST /share` on 2026-12-08.
+
+### Removed: `EidClient.share()` / `shareInfo()` — гарын үсэгтэй файлыг имэйлээр
+
+- **Өмнө:** `share(ShareRequest)` (`POST /share`), `shareInfo()` (discovery-ийн `share` блок), `ShareRequest`, `ShareResult`,
+  `ShareInfo`, `EidException.Share`, `EidErrorCodes.SHARE` ба share-ийн кодууд (`FILE_EMPTY` … `VALIDATOR_BUSY`), `Routes.SHARE`.
+- **Одоо:** бүгд хасагдсан (breaking, 0.x minor). CA `POST /share`-ийг 2026-12-08-нд бүрэн устгасан (ca-eidmongolia-mn PR #152) —
+  дуудвал 404.
+- **Яагаад:** хэрэглэгчийн шийдвэр 2026-12-08 («байлгахгүй, шууд хас»).
+- **Хаана:** `src/main/java/mn/eidmongolia/eid/{Share*.java (устсан),EidClient,EidErrorCodes,EidException,Routes,Dto}.java`,
+  `src/test/…/{ShareTest.java (устсан),ContractTest.java,OrganizationPersonTest.java}`, README ×3.
+- **Шалгасан:** CI (локал build/test ажиллуулаагүй).
+
 ## 0.5.0 — 2026-12-08
 
 Minor release: hybrid-reference PDFs (`/XRefStm`, Word) validate and sign under the CA's rules (`docs/specs/hybrid-xref.md` R1–R9); the signer refuses every file the validator rejects.
