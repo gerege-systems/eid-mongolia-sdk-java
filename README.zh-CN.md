@@ -15,7 +15,7 @@
 - Java 17+，**无运行时依赖**——`java.security` + 一个小型 DER writer（不使用 BouncyCastle、Jackson、Kotlin）。
 - 线程安全，无全局状态。PAdES 仅在 `complete`（TSA、OCSP/CRL）以及 `EidQr.verify` 的默认 OCSP 中使用网络。
 - **完整的 RP-API 客户端**（`mn.eidmongolia.eid`，自 0.2.0 起）：认证、签名、session、带 OCSP 吊销检查的响应验证器、
-  PDF 签名登记、组织 / 个人 / e-Seal / 令牌 / 分享、“我的 QR”客户端以及“使用 eID 登录”按钮后端——范围与 Go 和
+  PDF 签名登记、组织 / 个人 / e-Seal / 令牌、“我的 QR”客户端以及“使用 eID 登录”按钮后端——范围与 Go 和
   TypeScript SDK 相同（见下文支持矩阵）。
 - 验证已签名的 PDF（`EidPades.validatePdf`）——与 Go / TS 相同的报告（见下文）。
 
@@ -278,7 +278,7 @@ PdfSignatureRegistered reg = eid.pdf().registerSignature(done.registration(s.ses
 `POST /pdf/signatures`；遇到 409 `PRIOR_MISMATCH` 时按 Go / TS 的方式重试先前签名的组合。无效输入（缺少 docID / cms、
 revIndex 不在 1…16、手机签名缺少 sessionID …）会在发出任何请求之前抛出 `IllegalArgumentException`。
 
-### 组织、个人、e-Seal、令牌、分享
+### 组织、个人、e-Seal、令牌
 
 - `organization()`：`getRepresentations(personEtsi)`、`sealGrants(personEtsi)`。
 - `person()`（PKI_READ）：`certificates`、`devices`、`activity(etsi, ActivityQuery)`、`summary`、`children`。
@@ -289,7 +289,6 @@ revIndex 不在 1…16、手机签名缺少 sessionID …）会在发出任何�
 - `token()`：`issueCertificate`、`previewCertificate`、`certificateResult`、`certificateInfo`、`authChallenge`、
   `authVerify`（发送前用 validator 的证书链检查 r‖s 签名与证书），静态方法 `verifyTokenCertificates`、
   `tokenAuthDigest`、`tokenLimitOf`。
-- `share(ShareRequest)`（以 multipart 邮件发送已签名文件；CA 不保存）与 `shareInfo()`。
 - 路径参数（ETSI / session / request id）为空、`.` 或 `..` 时在发出任何请求之前即被拒绝。
 
 ### 我的 QR 客户端
@@ -468,7 +467,7 @@ cookie）；使用 `insecureCookie`、`cookieDomain` 或其他 `cookiePath` 时�
 | 签名（推送、device link、linked、文本）、证书选择 | ✓ |
 | 验证器（认证、签名、证书选择）、根证书、OCSP 检查器、subject | ✓ |
 | PDF 签名登记（`POST /pdf/signatures`） | ✓ |
-| 组织、个人（PKI_READ）、e-Seal（证书、授权、摘要盖章）、令牌、分享 | ✓ |
+| 组织、个人（PKI_READ）、e-Seal（证书、授权、摘要盖章）、令牌 | ✓ |
 | 我的 QR parse / verify / start / result / check | ✓ |
 | 登录按钮后端（JDK 适配器；Servlet / Spring 示例） | ✓ |
 | PAdES prepare / complete / suggestPlacement / 登记请求体 | ✓ |

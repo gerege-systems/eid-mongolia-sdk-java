@@ -128,26 +128,6 @@ public final class EidErrorCodes {
     /** 409: certificate inactive, revoked or expired. */
     public static final String CERT_NOT_ACTIVE = "CERT_NOT_ACTIVE";
 
-    // POST /share.
-    public static final String FILE_EMPTY = "FILE_EMPTY";
-    public static final String RECIPIENT_REQUIRED = "RECIPIENT_REQUIRED";
-    public static final String TOO_MANY_RECIPIENTS = "TOO_MANY_RECIPIENTS";
-    public static final String RECIPIENT_INVALID = "RECIPIENT_INVALID";
-    public static final String RECIPIENT_DUPLICATE = "RECIPIENT_DUPLICATE";
-    /** 413. */
-    public static final String FILE_TOO_LARGE = "FILE_TOO_LARGE";
-    /** 415. */
-    public static final String FILE_TYPE_NOT_SUPPORTED = "FILE_TYPE_NOT_SUPPORTED";
-    /** 422 + {@link EidException.Share#reason()}. */
-    public static final String FILE_NOT_SIGNED = "FILE_NOT_SIGNED";
-    /** 502 + sent / failed / recipients. */
-    public static final String MAIL_FAILED = "MAIL_FAILED";
-    /** 503 (older CA). */
-    public static final String SHARE_DISABLED = "SHARE_DISABLED";
-    public static final String MAIL_UNAVAILABLE = "MAIL_UNAVAILABLE";
-    public static final String VALIDATOR_UNAVAILABLE = "VALIDATOR_UNAVAILABLE";
-    public static final String VALIDATOR_BUSY = "VALIDATOR_BUSY";
-
     /** Token codes (Go {@code TokenErrorCodes}, same order; shared codes included). */
     public static final List<String> TOKEN = List.of(TOKEN_LIMIT_REACHED, TOKEN_IN_USE, TOKEN_SCOPE_CHANGE,
         ACCOUNT_DELETE_PENDING, APP_ATTESTATION_INVALID, TOKEN_ISSUANCE_PENDING, KYC_INCOMPLETE, NO_ACTIVE_DEVICE,
@@ -158,11 +138,6 @@ public final class EidErrorCodes {
         REPRESENTATION_REVOKED, REPRESENTATION_DENIED, REPRESENTATION_PENDING, REPRESENTATION_EXPIRED,
         ORG_NOT_ACTIVE, ORG_NOT_FOUND, SIGNER_UNIDENTIFIED,
         RATE_LIMITED, STATE_UNAVAILABLE, ISSUANCE_PENDING);
-
-    /** POST /share codes (Go {@code ShareErrorCodes}, same order). */
-    public static final List<String> SHARE = List.of(REQUEST_INVALID, FILE_EMPTY, RECIPIENT_REQUIRED, TOO_MANY_RECIPIENTS,
-        RECIPIENT_INVALID, RECIPIENT_DUPLICATE, FILE_TOO_LARGE, FILE_TYPE_NOT_SUPPORTED, FILE_NOT_SIGNED, RATE_LIMITED,
-        MAIL_FAILED, SHARE_DISABLED, MAIL_UNAVAILABLE, VALIDATOR_UNAVAILABLE, VALIDATOR_BUSY);
 
     /** Codes {@link EidException.Api#retryable()} recognises (Go {@code RetryableCodes}, TS {@code RETRYABLE_ERROR_CODES}). */
     public static final List<String> RETRYABLE = List.of(RATE_LIMITED, STATE_UNAVAILABLE, ISSUANCE_PENDING);

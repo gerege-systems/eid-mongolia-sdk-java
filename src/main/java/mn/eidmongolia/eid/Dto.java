@@ -70,7 +70,7 @@ final class Dto {
         return v == null ? new Json.Obj() : v;
     }
 
-    /** A parsed JSON value back to text (raw sub-blocks such as discovery's share / tokenCertificate). */
+    /** A parsed JSON value back to text (raw sub-blocks such as discovery's tokenCertificate). */
     static String text(Object v) {
         return Json.stringify(plain(v));
     }

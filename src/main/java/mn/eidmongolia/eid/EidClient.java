@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
  *
  * <p>Services: {@link #auth()}, {@link #sign()} (incl. certificate choice), {@link #session()}, {@link #pdf()},
  * {@link #validator()} (trust: {@link Builder#trust}; revocation: {@link OcspRevocationChecker}); crypto helpers
- * {@link Acsp}, {@link DeviceLink}, {@link EidCrypto}. {@link #organization()}, {@link #person()}, {@link #seal()}, {@link #token()}, {@link #qr()}, {@link #share}.
+ * {@link Acsp}, {@link DeviceLink}, {@link EidCrypto}. {@link #organization()}, {@link #person()}, {@link #seal()}, {@link #token()}, {@link #qr()}.
  */
 public final class EidClient {
     /** The official RP-API host (all RPs since 2026-09-28, no /v3); mTLS RPs too. */
@@ -62,7 +62,6 @@ public final class EidClient {
     private final SealService seal;
     private final TokenService token;
     private final QrService qr;
-    private final ShareService share;
 
     private EidClient(Builder b) {
         if (b.credentials.apiSecret().isEmpty()) throw new IllegalArgumentException("eid: Credentials.apiSecret шаардлагатай");
@@ -86,7 +85,6 @@ public final class EidClient {
         this.seal = new SealService(http, clock, sleeper, pdfTimeout);
         this.token = new TokenService(http, credentials, validator);
         this.qr = new QrService(http, credentials, session, clock, b.qrIssuer, b.qrTrust);
-        this.share = new ShareService(http);
     }
 
     private static Duration positiveOr(Duration d, Duration def) {
@@ -148,22 +146,6 @@ public final class EidClient {
     /** «My QR»: start / result / check, verified by {@link mn.eidmongolia.eid.pades.EidQr}. */
     public QrService qr() {
         return qr;
-    }
-
-    /**
-     * POST /share (SIGN permission; Go {@code Client.Share}): e-mails a signed file (PDF with a valid eID signature) to 1–5
-     * recipients as an attachment; the CA does not keep it. 150 s timeout.
-     *
-     * @throws EidException.Share {@link EidErrorCodes#SHARE} codes (422 reason, 502 sent / failed / recipients)
-     * @throws EidException.Authentication 401, {@link EidException.Forbidden} 403, {@link EidException.Network}
-     */
-    public ShareResult share(ShareRequest request) {
-        return share.share(request);
-    }
-
-    /** Discovery's share block (Go {@code ShareInfo}); absent on an older CA → enabled false. */
-    public ShareInfo shareInfo() {
-        return share.info();
     }
 
     /** Credentials.rpName — the RP name shown on the citizen's phone. */

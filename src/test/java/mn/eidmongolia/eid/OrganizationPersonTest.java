@@ -12,7 +12,7 @@ import org.junit.Test;
 /**
  * OrganizationService and PersonService against the fake RP-API (ports of Go client_test.go TestOrganization,
  * x509_gaps_test.go TestRepresentationsRaw, portal_gaps_test.go TestPersonService / TestRoleLabel /
- * TestRightTypeSourceLabel, share_test.go TestPersonCertificateRevocationFields / TestPersonCertificateTokenSerial,
+ * TestRightTypeSourceLabel, person_certificates_test.go TestPersonCertificateRevocationFields / TestPersonCertificateTokenSerial,
  * seal_grant_test.go TestOrganization_SealGrants; TS organization/person tests).
  */
 public class OrganizationPersonTest {

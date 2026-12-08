@@ -15,7 +15,7 @@
 - Java 17+, **runtime хамааралгүй** — `java.security` + жижиг DER writer (BouncyCastle, Jackson, Kotlin үгүй).
 - Thread-safe, глобал төлөвгүй. PAdES сүлжээг зөвхөн `complete`-д (TSA, OCSP/CRL) ба `EidQr.verify`-ийн анхдагч OCSP-д ашиглана.
 - **Бүрэн RP-API клиент** (`mn.eidmongolia.eid`, 0.2.0-оос): нэвтрэлт, гарын үсэг, session, OCSP цуцлалттай хариуны
-  validator, PDF гарын үсгийн бүртгэл, байгууллага / иргэн / e-Seal / токен / share, «Миний QR» клиент ба «eID-ээр нэвтрэх»
+  validator, PDF гарын үсгийн бүртгэл, байгууллага / иргэн / e-Seal / токен, «Миний QR» клиент ба «eID-ээр нэвтрэх»
   товчны backend — Go ба TypeScript SDK-тэй ижил хүрээ (доорх дэмжлэгийн хүснэгт).
 - Гарын үсэгтэй PDF шалгах (`EidPades.validatePdf`) — Go / TS-тэй ижил тайлан (доор).
 
@@ -280,7 +280,7 @@ PdfSignatureRegistered reg = eid.pdf().registerSignature(done.registration(s.ses
 оролт (docID / cms алга, revIndex 1…16-аас гадуур, утсанд sessionID алга …) ямар ч хүсэлтээс өмнө
 `IllegalArgumentException`.
 
-### Байгууллага, иргэн, e-Seal, токен, share
+### Байгууллага, иргэн, e-Seal, токен
 
 - `organization()`: `getRepresentations(personEtsi)`, `sealGrants(personEtsi)`.
 - `person()` (PKI_READ): `certificates`, `devices`, `activity(etsi, ActivityQuery)`, `summary`, `children`.
@@ -291,7 +291,6 @@ PdfSignatureRegistered reg = eid.pdf().registerSignature(done.registration(s.ses
 - `token()`: `issueCertificate`, `previewCertificate`, `certificateResult`, `certificateInfo`, `authChallenge`,
   `authVerify` (r‖s гарын үсэг ба гэрчилгээг илгээхээс өмнө validator-ийн гинжээр шалгана), static
   `verifyTokenCertificates`, `tokenAuthDigest`, `tokenLimitOf`.
-- `share(ShareRequest)` (гарын үсэгтэй файлыг multipart имэйлээр; CA хадгалахгүй) ба `shareInfo()`.
 - Замын параметр (ETSI / session / request id) хоосон, `.` эсвэл `..` бол ямар ч хүсэлтээс өмнө татгалзана.
 
 ### «Миний QR» клиент
@@ -481,7 +480,7 @@ callback `eid_error=expired`). 0.2.0-оос шинэчлэхэд явагдаж 
 | Гарын үсэг (push, device link, linked, text), гэрчилгээ сонголт | ✓ |
 | Validator (auth, sign, гэрчилгээ сонголт), root, OCSP шалгагч, subject | ✓ |
 | PDF гарын үсгийн бүртгэл (`POST /pdf/signatures`) | ✓ |
-| Байгууллага, иргэн (PKI_READ), e-Seal (гэрчилгээ, grant, digest-д тамга), токен, share | ✓ |
+| Байгууллага, иргэн (PKI_READ), e-Seal (гэрчилгээ, grant, digest-д тамга), токен | ✓ |
 | «Миний QR» parse / verify / start / result / check | ✓ |
 | Нэвтрэх товчны backend (JDK adapter; Servlet / Spring жишээ) | ✓ |
 | PAdES prepare / complete / suggestPlacement / бүртгэлийн бие | ✓ |
