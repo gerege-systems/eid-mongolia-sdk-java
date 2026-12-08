@@ -277,17 +277,11 @@ final class Classifier {
                     int c = fin.b[i] & 0xff;
                     if (c == 0 || c == '%') throw fail();
                 }
-                // Hybrid section (docs/specs/hybrid-xref.md §R5): its stream is a new object after the range too
-                // (pointing at an older xref stream inside the range would restore the rows it hid), parsed strictly.
-                // Our signers (digitorus, mobile PdfIncremental, this SDK) never write /XRefStm → not in own.
-                if (s.stmStart != 0) {
-                    if (own || s.stmStart < end) throw fail();
-                    PdfParser sp = fin.parser(s.stmStart);
-                    sp.strict = true;
-                    sp.indirect(null);
-                    spans.add(new int[] {s.stmStart, s.stmEnd});
-                    keys.add("XRefStm");
-                }
+                // Hybrid section (docs/specs/hybrid-xref.md §R5): never after a signature, in any profile or step (own,
+                // DSS-only, cumulative). Our signers (digitorus, mobile PdfIncremental, this SDK) never write one, there is
+                // no evidence Acrobat LTV does, and pdf.js reads a table free row and the stream's /Prev unlike the spec —
+                // left open it would be a shadow path.
+                if (s.stmStart != 0) throw fail();
             } else {
                 keys.addAll(List.of("Type", "W", "Index", "Length", "Filter", "DecodeParms"));
                 PdfParser sp = fin.parser(s.start);
@@ -306,7 +300,7 @@ final class Classifier {
                     if (e.off < end || e.off >= fin.len) throw fail();
                     int c = fin.b[(int) e.off] & 0xff;
                     if (c < '0' || c > '9') throw fail();
-                    if (e.off == s.start || (s.stmStart != 0 && e.off == s.stmStart)) { // the xref stream lists itself
+                    if (e.off == s.start) {
                         infra.add(num);
                         xrefSelf.add(num);
                         continue;
@@ -431,6 +425,12 @@ final class Classifier {
         if (!isRef(fr) || !isRef(br) || (((PRef) fr).num != ((PRef) br).num && !isNew.contains(((PRef) fr).num))) throw fail();
         Object fco = fin.deref((PRef) fr);
         Object bco = base.deref((PRef) br);
+        // Prod profile: after a signature the Catalog never moves into (or newly appears in) an object stream (R8) — our
+        // signer and the LTV step write it as a direct object; a compressed Catalog opens a path through ObjStm parsing.
+        if (ownProfile) {
+            XrefEnt fe = ent(fin.xref, ((PRef) fr).num);
+            if (fe.kind == ENT_COMP && !entEq(fe, ent(base.xref, ((PRef) br).num))) throw fail();
+        }
         List<String> except = new ArrayList<>(List.of("AcroForm", "DSS", "Perms", "Version"));
         if (dssOnly) except.addAll(List.of("Extensions", "Metadata"));
         if (!isDict(fco) || !isDict(bco) || !sameExcept(dict(bco), dict(fco), except.toArray(new String[0]))) throw fail();

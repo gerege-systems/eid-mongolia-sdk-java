@@ -88,9 +88,13 @@ public class ParserHardeningTest {
         assertEquals("FlateDecode", d2.get("Filter").name());
     }
 
-    /** An xref stream /Index count beyond the /Size limit (2^21) adds no entries past it (hostile count → no allocation). */
+    /**
+     * An xref stream /Index count beyond the /Size limit (2^21): no allocation per row, and the file is refused — its rows
+     * give object 0 and ids past /Size an object-stream entry (ca-eidmongolia-mn docs/specs/hybrid-xref.md R1 /Size, R8;
+     * the reader reads the xref like the validator).
+     */
     @Test
-    public void xrefStreamIndexBeyondSizeLimitIgnored() {
+    public void xrefStreamIndexBeyondSizeLimitRefused() {
         int rows = (1 << 21) + 4096;
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] head = Text.latin1("%PDF-1.7\n");
@@ -105,8 +109,12 @@ public class ParserHardeningTest {
             + rows + " >>\nstream\n"), data, Text.latin1("\nendstream\nendobj\nstartxref\n" + xrefOff + "\n%%EOF\n"));
         out.write(x, 0, x.length);
         assertTrue(catOff > 0);
-        PdfReader r = PdfReader.open(out.toByteArray());
-        assertTrue(String.valueOf(r.maxObjectId()), r.maxObjectId() < Structure.MAX_XREF_SIZE);
+        try {
+            PdfReader.open(out.toByteArray());
+            fail("opened");
+        } catch (PdfException expected) {
+            // refused
+        }
     }
 
     /** Go isVerifyPage reads /Annots under one recover(): an unreadable annotation → the page is not a verify page. */

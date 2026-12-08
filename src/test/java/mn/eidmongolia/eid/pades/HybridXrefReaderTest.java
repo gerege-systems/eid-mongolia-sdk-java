@@ -18,8 +18,10 @@ import org.junit.Test;
 
 /**
  * The PAdES writer's reader on the shared hybrid-xref fixtures (ca-eidmongolia-mn docs/specs/hybrid-xref.md, README.md
- * in src/test/resources/hybrid-xref): it opens exactly the files the validator's xref view accepts, so nothing the
- * validator rejects is signable, and its merge (R3) reads object 5 from the /XRefStm stream like the validator.
+ * in src/test/resources/hybrid-xref): it takes its xref from the validator (Engine.xref), so it opens 01, 02, 04, 07, 24
+ * (and 28, whose object 5 then does not read) and refuses every other file before signing. 21 (/Encrypt only in an older
+ * section) is refused at open here, where the mobile readers open it flagged encrypted — the signer refuses it either
+ * way, as PDF_ENCRYPTED through the /Encrypt scan.
  */
 public class HybridXrefReaderTest {
     private static final Date NOW = new Date(1_764_590_400_000L);
@@ -33,18 +35,39 @@ public class HybridXrefReaderTest {
         }
     }
 
-    /** README outcome per fixture at the xref level: true = opens. */
+    /** README outcome per fixture for this reader: true = opens. */
     private static Map<String, Boolean> outcomes() {
         Map<String, Boolean> m = new LinkedHashMap<>();
         m.put("01-hybrid-base.pdf", true);
         m.put("02-hybrid-signed-mobile.pdf", true);
-        m.put("03-hybrid-conflict.pdf", false); // R2
-        m.put("04-hybrid-same-entry.pdf", true); // R2: identical rows allowed
-        m.put("05-hybrid-xrefstm-out-of-range.pdf", false); // R1
-        m.put("06-hybrid-xrefstm-not-xref.pdf", false); // R1
-        m.put("07-hybrid-later-modifies.pdf", true); // opens; the modification is the revision check's (R5)
-        m.put("08-hybrid-later-xrefstm-into-signed.pdf", false); // R1: the stream is the signed base section's
-        m.put("09-hybrid-stream-free-hides-older.pdf", false); // R4
+        m.put("03-hybrid-conflict.pdf", false);
+        m.put("04-hybrid-same-entry.pdf", true);
+        m.put("05-hybrid-xrefstm-out-of-range.pdf", false);
+        m.put("06-hybrid-xrefstm-not-xref.pdf", false);
+        m.put("07-hybrid-later-modifies.pdf", true);
+        m.put("08-hybrid-later-xrefstm-into-signed.pdf", false);
+        m.put("09-hybrid-stream-free-hides-older.pdf", false);
+        m.put("10-hybrid-stm-beyond-size.pdf", false);
+        m.put("11-hybrid-stm-prev.pdf", false);
+        m.put("12-hybrid-stm-root.pdf", false);
+        m.put("13-hybrid-xrefstm-alias.pdf", false);
+        m.put("14-hybrid-stm-container-beyond-size.pdf", false);
+        m.put("15-hybrid-stm-gen-overflow.pdf", false);
+        m.put("16-hybrid-stm-duplicate-row.pdf", false);
+        m.put("17-hybrid-table-duplicate-row.pdf", false);
+        m.put("18-plain-inuse-beyond-size.pdf", false);
+        m.put("19-hybrid-same-section-free.pdf", false);
+        m.put("20-hybrid-stm-size-above-trailer.pdf", false);
+        m.put("21-plain-encrypt-older-section.pdf", false);
+        m.put("22-plain-startxref-outside-1024.pdf", false);
+        m.put("23-plain-junk-after-eof.pdf", false);
+        m.put("24-plain-valid.pdf", true);
+        m.put("25-plain-obj0-in-use.pdf", false);
+        m.put("26-hybrid-stm-obj0-type1.pdf", false);
+        m.put("27-plain-subsection-1-free.pdf", false);
+        m.put("28-hybrid-objstm-gen1.pdf", true);
+        m.put("29-hybrid-stm-indirect-length.pdf", false);
+        m.put("30-plain-size-real.pdf", false);
         return m;
     }
 
@@ -58,15 +81,29 @@ public class HybridXrefReaderTest {
     }
 
     @Test
-    public void readerAcceptsExactlyWhatTheValidatorAccepts() {
+    public void readerOpensExactlyTheReadmeFiles() {
         for (Map.Entry<String, Boolean> e : outcomes().entrySet()) {
-            byte[] doc = fixture(e.getKey());
-            assertEquals(e.getKey() + " validator", e.getValue(), Engine.xrefViewOk(doc));
-            assertEquals(e.getKey() + " reader", e.getValue(), readerOpens(doc));
+            assertEquals(e.getKey(), e.getValue(), readerOpens(fixture(e.getKey())));
         }
+        // 21: the signer's /Encrypt scan still reports it (PDF_ENCRYPTED before any other check).
+        assertTrue(Structure.hasEncryptRef(fixture("21-plain-encrypt-older-section.pdf")));
     }
 
-    /** R3: object 5 is free in the table, in ObjStm 6 per the /XRefStm stream — the stream's row, the Helvetica font. */
+    /** 28: the container ObjStm 6 has generation 1 — object 5 does not read as the font (R8). */
+    @Test
+    public void objectStreamGenerationOne() {
+        PdfReader r = PdfReader.open(fixture("28-hybrid-objstm-gen1.pdf"));
+        boolean font;
+        try {
+            PdfDict d = r.obj(new PdfRef(5, 0)).dict();
+            font = d != null && "Helvetica".equals(d.get("BaseFont").name());
+        } catch (RuntimeException e) {
+            font = false;
+        }
+        assertFalse(font);
+    }
+
+    /** R3: object 5 is free in the older table, absent from the hybrid one, in ObjStm 6 per its stream — the Helvetica font. */
     @Test
     public void mergeReadsTheStreamRow() {
         for (String name : List.of("01-hybrid-base.pdf", "02-hybrid-signed-mobile.pdf", "04-hybrid-same-entry.pdf")) {
@@ -85,7 +122,7 @@ public class HybridXrefReaderTest {
     public void signatureRevisionOnHybridBase() throws Exception {
         byte[] base = fixture("01-hybrid-base.pdf");
         SignatureRevision.Prepared p = SignatureRevision.prepare(base, NOW, "A B", "", null);
-        assertTrue(Engine.xrefViewOk(p.pdf));
+        Engine.xref(p.pdf); // the validator's xref of the signed output opens
         assertTrue(Arrays.equals(base, Arrays.copyOf(p.pdf, base.length)));
         String added = new String(p.pdf, base.length, p.pdf.length - base.length, StandardCharsets.ISO_8859_1);
         assertFalse(added.contains("/XRefStm"));
@@ -95,7 +132,7 @@ public class HybridXrefReaderTest {
         assertTrue(r.startXref > base.length);
         assertEquals("xref", new String(p.pdf, r.startXref, 4, StandardCharsets.ISO_8859_1));
         assertEquals("Helvetica", r.obj(new PdfRef(5, 0)).dict().get("BaseFont").name());
-        assertTrue(r.maxObjectId() >= 8); // new ids above the stream-only 5, 6, 7
+        assertTrue(r.maxObjectId() >= 10); // new ids at /Size 10 and above
     }
 
     /** Files the validator rejects are refused before a signature revision is written (PDF_INVALID). */

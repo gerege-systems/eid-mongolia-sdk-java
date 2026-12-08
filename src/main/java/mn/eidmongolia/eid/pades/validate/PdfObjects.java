@@ -254,11 +254,10 @@ final class PdfObjects {
         /** Hybrid: with the /XRefStm stream's rows merged in (PdfView.hybrid). */
         final Map<Integer, XrefEnt> ents = new java.util.LinkedHashMap<>();
         /**
-         * Hybrid (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): start and end of the xref stream object it names
+         * Hybrid (classic trailer + /XRefStm, ISO 32000-1 §7.5.8.4): real start of the xref stream object it names
          * (stmStart == 0: not hybrid); stmFree — ids absent from the table that the stream marks free.
          */
         int stmStart;
-        int stmEnd;
         java.util.Set<Integer> stmFree = java.util.Set.of();
 
         XrefSection(int off, int start) {

@@ -67,11 +67,6 @@ final class PdfReader {
         static XrefEntry inStream(int stream, int index) {
             return new XrefEntry(true, 0, 0, stream, index);
         }
-
-        /** The same row (hybrid R2: a table and an /XRefStm row for one id must be identical). */
-        boolean same(XrefEntry o) {
-            return compressed == o.compressed && off == o.off && gen == o.gen && stream == o.stream && index == o.index;
-        }
     }
 
     private static final class ObjStm {
@@ -160,9 +155,6 @@ final class PdfReader {
         // Go reader: an xref-stream row of type 0 (free) or type 1 with offset 0 occupies its id — older sections cannot
         // fill it and the object reads as null. A classic table's free entry does not.
         Set<Integer> hidden = new HashSet<>();
-        // Ids a newer hybrid stream marked free (R4: an older in-use row is ambiguous).
-        Set<Integer> stmFreeAbove = new HashSet<>();
-        boolean hybrid = false;
         // One reader for every xref stream section: their decoding shares one work budget (MAX_WORK).
         PdfReader bare = new PdfReader(data, "", new PdfDict(), 0, false, Collections.emptyMap());
         while (offset != null) {
@@ -172,49 +164,58 @@ final class PdfReader {
             seen.add(off);
             Section sec = readSection(data, off, bare);
             if (first == null) first = sec;
-            // Hybrid file (ISO 32000-1 §7.5.8.4, ca-eidmongolia-mn docs/specs/hybrid-xref.md — the CA validator's rules,
-            // iOS/Android identical): the table's in-use rows win, the /XRefStm stream fills the rest. Anything the
-            // validator rejects is refused here before signing: /XRefStm not a positive in-file offset of an unseen xref
-            // stream (R1), an id in use in both with different rows (R2), a stream free row hiding an older section's
-            // object (R4).
             Map<Integer, XrefEntry> merged = new HashMap<>(sec.entries);
-            Set<Integer> stmFree = Collections.emptySet();
-            if (!sec.isStream && !sec.dict.get("XRefStm").isNull()) {
-                hybrid = true;
+            if (!sec.isStream) {
                 Long stmL = sec.dict.get("XRefStm").asLong();
-                if (stmL == null || stmL < 1 || stmL >= data.length || seen.contains((int) (long) stmL)) {
-                    throw new PdfException("bad /XRefStm");
+                if (stmL != null) {
+                    int stm = (int) (long) stmL;
+                    if (!seen.contains(stm)) {
+                        seen.add(stm);
+                        try {
+                            Map<Integer, XrefEntry> extra = readSection(data, stm, bare).entries;
+                            for (Map.Entry<Integer, XrefEntry> e : extra.entrySet()) merged.putIfAbsent(e.getKey(), e.getValue());
+                        } catch (WorkLimit e) {
+                            throw e;
+                        } catch (Exception e) {
+                            // ignored, as digitorus
+                        }
+                    }
                 }
-                int stm = (int) (long) stmL;
-                seen.add(stm);
-                Section x = readSection(data, stm, bare);
-                if (!x.isStream) throw new PdfException("/XRefStm is not an xref stream");
-                for (Map.Entry<Integer, XrefEntry> e : x.entries.entrySet()) {
-                    XrefEntry t = merged.get(e.getKey());
-                    if (t == null) merged.put(e.getKey(), e.getValue());
-                    else if (!t.same(e.getValue())) throw new PdfException("/XRefStm conflicts with the xref table");
-                }
-                stmFree = new HashSet<>();
-                for (int k : x.hidden) if (!merged.containsKey(k)) stmFree.add(k);
             }
-            for (int k : merged.keySet()) if (stmFreeAbove.contains(k)) throw new PdfException("/XRefStm free row hides an older object");
             for (Map.Entry<Integer, XrefEntry> e : merged.entrySet()) {
                 if (!hidden.contains(e.getKey())) entries.putIfAbsent(e.getKey(), e.getValue());
             }
             hidden.addAll(sec.hidden);
-            for (int k : stmFree) if (!entries.containsKey(k) && !hidden.contains(k)) stmFreeAbove.add(k);
-            hidden.addAll(stmFree);
             Long prev = sec.dict.get("Prev").asLong();
             offset = prev == null ? null : (int) (long) prev;
         }
         if (first == null) throw new PdfException("no xref");
-        // The checks above are the mobile readers'; this reader also has the validator itself (same jar): a hybrid file
-        // is signed only when the validator's xref view of it opens (xref stream shape and decoding, chain, /Size), so
-        // the signed output cannot fail there — "signed but invalid".
-        if (hybrid && !Engine.xrefViewOk(data)) throw new PdfException("hybrid xref rejected by the validator");
+        // The objects come from the validator's own xref (ca-eidmongolia-mn docs/specs/hybrid-xref.md: the signer reader
+        // reads the xref exactly like the validator — hybrid /XRefStm R1–R4, duplicate rows, row bounds, object 0, the
+        // /Size rule, /Encrypt in any section, the startxref window). A file the validator rejects is never signed, and
+        // the writer sees the objects the validator sees. The walk above still gives the trailer and the section kind.
+        entries = validatorXref(data);
         PdfReader r = new PdfReader(data, version, first.dict, sx, first.isStream, entries);
         r.work = bare.work;
         return r;
+    }
+
+    /** {@link Engine#xref} as this reader's entries; a file the validator rejects is a {@link PdfException}. */
+    private static Map<Integer, XrefEntry> validatorXref(byte[] data) {
+        Map<Integer, long[]> v;
+        try {
+            v = Engine.xref(data);
+        } catch (IllegalArgumentException e) {
+            throw new PdfException("cross-reference not accepted by the validator: " + e.getMessage());
+        }
+        Map<Integer, XrefEntry> out = new HashMap<>();
+        for (Map.Entry<Integer, long[]> e : v.entrySet()) {
+            long[] x = e.getValue();
+            // An offset past the file (a stream row) fails when read, like the validator's get().
+            out.put(e.getKey(), x[0] == 1 ? XrefEntry.offset((int) Math.min(x[1], Integer.MAX_VALUE), (int) x[2])
+                : XrefEntry.inStream((int) x[1], (int) x[2]));
+        }
+        return out;
     }
 
     static String headerVersion(byte[] b) {

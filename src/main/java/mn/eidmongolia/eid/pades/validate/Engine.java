@@ -54,17 +54,26 @@ public final class Engine {
     }
 
     /**
-     * INTERNAL (see the class comment): the validator's xref view of the whole document opens — the /Prev chain, the
-     * hybrid /XRefStm rules (ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4), /Size, /Encrypt. The PAdES writer's
-     * reader refuses a hybrid file otherwise, so it never signs one the validator then rejects.
+     * INTERNAL (see the class comment): the validator's merged cross-reference of the whole document (PdfView.open —
+     * ca-eidmongolia-mn docs/specs/hybrid-xref.md R1–R4, R7, R8: /Prev chain, hybrid /XRefStm, duplicate rows, row
+     * bounds, object 0, the /Size rule, /Encrypt in any section). The PAdES writer's reader takes its xref from here, so
+     * it signs exactly the files the validator reads and sees the same objects. In-use ids only: id → {1, offset,
+     * generation} or {2, object stream number, index}. Throws IllegalArgumentException when the validator rejects it.
      */
-    public static boolean xrefViewOk(byte[] doc) {
+    public static Map<Integer, long[]> xref(byte[] doc) {
+        PdfView v;
         try {
-            PdfView.open(doc, doc.length, new PdfObjects.PdfBudget());
-            return true;
+            v = PdfView.open(doc, doc.length, new PdfObjects.PdfBudget());
         } catch (RuntimeException | StackOverflowError e) {
-            return false;
+            throw new IllegalArgumentException(e.getMessage());
         }
+        Map<Integer, long[]> out = new HashMap<>();
+        for (Map.Entry<Integer, PdfObjects.XrefEnt> me : v.xref.entrySet()) {
+            PdfObjects.XrefEnt e = me.getValue();
+            if (e.kind == PdfObjects.ENT_USE) out.put(me.getKey(), new long[] {1, e.off, e.gen});
+            else if (e.kind == PdfObjects.ENT_COMP) out.put(me.getKey(), new long[] {2, e.off, e.idx});
+        }
+        return out;
     }
 
     /** INTERNAL entry point (see the class comment). */

@@ -89,6 +89,11 @@ final class PdfView {
                     long o = Long.parseLong(os);
                     long g = Long.parseLong(gs);
                     if (o > len || g > 65535) throw PdfObjError.syntax();
+                    // Object 0 (R8): pdf.js reads a non-free row 0 as "unexpected first object" and loses that section's
+                    // trailer and /Prev (full scan); a "1 N" subsection whose first row is free it renumbers from 0.
+                    if ((first + i == 0 && row.charAt(17) != 'f') || (first == 1 && i == 0 && row.charAt(17) == 'f')) {
+                        throw PdfObjError.syntax();
+                    }
                     XrefEnt e;
                     if (row.charAt(17) == 'n') e = useEnt(o, g);
                     else if (row.charAt(17) == 'f') e = FREE;
@@ -115,11 +120,13 @@ final class PdfView {
      * table leaves free or absent).
      * <ul>
      *   <li>/XRefStm is a positive integer inside the file pointing at an "N G obj" /Type /XRef stream (every xrefStream
-     *       check); that stream's /Prev and /XRefStm are not followed (spec);</li>
+     *       check) whose dictionary has only HYBRID_STM_KEYS, /Prev /Root /Info /ID equal to the section trailer's (Word
+     *       copies them; the spec ignores the stream's /Prev, pdf.js follows it) and /Size not above the trailer's;</li>
      *   <li>an id in use in both the table and the stream with a different row (offset, generation, ObjStm/index) is
      *       rejected: a pre-1.5 and a current reader would see different objects ("shadow");</li>
      *   <li>in use in the table, free in the stream → the table's row (every reader agrees);</li>
-     *   <li>free/absent in the table, in use in the stream → the stream's row (the spec's purpose);</li>
+     *   <li>free in the table (f / n at offset 0), in use in the stream → rejected (pdf.js picks the free row, R2);</li>
+     *   <li>absent from the table, in use in the stream → the stream's row (Word: the hybrid section's table is empty);</li>
      *   <li>absent from the table, free in the stream → free (stmFree; open rejects one hiding an older object).</li>
      * </ul>
      */
@@ -132,14 +139,19 @@ final class PdfView {
         int start = p.pos;
         if (start >= len || !isDigit(b[start] & 0xff) || start == sec.start) throw PdfObjError.syntax();
         Map<Integer, XrefEnt> stm = new LinkedHashMap<>();
-        xrefStream(p, (e, num) -> {
+        Map<String, Object> sd = xrefStream(p, (e, num) -> {
             if (num >= MAX_OBJECT_NUMBER) throw PdfObjError.syntax();
             if (stm.containsKey((int) num)) throw PdfObjError.syntax();
             stm.put((int) num, e);
             budget.node();
         });
+        if (!Classifier.onlyKeys(sd, HYBRID_STM_KEYS)) throw PdfObjError.syntax();
+        for (String k : List.of("Prev", "Root", "Info", "ID")) {
+            if (dget(sd, k) != null && !PdfObjects.pdfEqual(dget(sd, k), dget(sec.trailer, k))) throw PdfObjError.syntax();
+        }
+        Object ts = dget(sec.trailer, "Size");
+        if (!isInt(ts) || (Long) dget(sd, "Size") > (Long) ts) throw PdfObjError.syntax(); // xrefStream: an integer ≥ 0
         sec.stmStart = start;
-        sec.stmEnd = p.pos;
         sec.stmFree = new HashSet<>();
         for (Map.Entry<Integer, XrefEnt> me : stm.entrySet()) {
             int num = me.getKey();
@@ -147,6 +159,10 @@ final class PdfView {
             XrefEnt t = ent(sec.ents, num);
             if (inUse(t)) {
                 if (inUse(e) && !entEq(e, t)) throw PdfObjError.syntax();
+            } else if (sec.ents.containsKey(num) && inUse(e)) {
+                // Free in the table (f / n at offset 0), in use in the stream: the spec picks the stream, pdf.js (`??=`,
+                // table first) the free row — a disagreement inside one section (R2). Word's hybrid table is empty.
+                throw PdfObjError.syntax();
             } else if (inUse(e)) {
                 sec.ents.put(num, e);
             } else if (!sec.ents.containsKey(num)) {
@@ -155,6 +171,13 @@ final class PdfView {
             }
         }
     }
+
+    /**
+     * Keys a /XRefStm stream dictionary may have: /Prev /Root /Info /ID only equal to the section trailer's (Word copies
+     * them; pdf.js follows /Prev), /Size not above the trailer's (Word writes one less). No /Encrypt or other key.
+     */
+    private static final List<String> HYBRID_STM_KEYS =
+        List.of("Type", "Size", "W", "Index", "Length", "Filter", "DecodeParms", "Prev", "Root", "Info", "ID");
 
     /** The xref stream object (/Type /XRef) at p: every row goes to set; returns its dictionary. */
     private Map<String, Object> xrefStream(PdfParser p, ObjLongConsumer<XrefEnt> set) {
@@ -197,11 +220,18 @@ final class PdfView {
                 if (width[0] > 0) kind = field(data, cur, width[0]);
                 double f2 = field(data, cur, width[1]);
                 double f3 = field(data, cur, width[2]);
+                if (f0 + j == 0 && kind != 0) throw PdfObjError.syntax(); // object 0 is free only (R8)
                 XrefEnt e;
+                // Bounds (docs/specs/hybrid-xref.md R1): generation ≤ 65535 (as a classic table), object stream number
+                // and index < MAX_OBJECT_NUMBER — no other reader truncates them to 16/32 bits into another object.
                 if (kind == 0) e = FREE;
-                else if (kind == 1) e = useEnt((long) f2, (long) f3);
-                else if (kind == 2) e = new XrefEnt(ENT_COMP, (long) f2, 0, (long) f3);
-                else throw PdfObjError.syntax();
+                else if (kind == 1) {
+                    if (f3 > 65535) throw PdfObjError.syntax();
+                    e = useEnt((long) f2, (long) f3);
+                } else if (kind == 2) {
+                    if (f2 >= MAX_OBJECT_NUMBER || f3 >= MAX_OBJECT_NUMBER) throw PdfObjError.syntax();
+                    e = new XrefEnt(ENT_COMP, (long) f2, 0, (long) f3);
+                } else throw PdfObjError.syntax();
                 set.accept(e, f0 + j);
             }
         }
@@ -287,7 +317,8 @@ final class PdfView {
     }
 
     ObjStm objStm(long num) {
-        if (ent(xref, num).kind != ENT_USE) throw PdfObjError.syntax();
+        // The container is direct with generation 0 (R8): pdf.js (and mobile) always load an ObjStm as "num 0 R".
+        if (ent(xref, num).kind != ENT_USE || ent(xref, num).gen != 0) throw PdfObjError.syntax();
         Object o = get((int) num);
         long off = ent(xref, num).off;
         ObjStm cached = budget.stms.get(off);
@@ -345,6 +376,9 @@ final class PdfView {
         long off = p.startxref();
         if (off < 0 || !allGapSpace(b, p.pos, len)) throw PdfObjError.syntax();
         Set<Long> seen = new HashSet<>();
+        // starts — sections' and /XRefStm streams' real starts (after white space): a raw /Prev offset (with leading
+        // space) and a /XRefStm never make one object read as two sections.
+        Set<Integer> starts = new HashSet<>();
         for (;;) {
             if (v.sections.size() == MAX_XREF_SECTIONS || seen.contains(off) || off >= len) throw PdfObjError.syntax();
             seen.add(off);
@@ -354,9 +388,9 @@ final class PdfView {
             // overlapping another section of the chain (or another /XRefStm) would make the owning section depend on
             // the reader.
             if (dget(sec.trailer, "Encrypt") != null) throw PdfObjError.syntax();
-            if (sec.stmStart != 0) {
-                if (seen.contains((long) sec.stmStart)) throw PdfObjError.syntax();
-                seen.add((long) sec.stmStart);
+            for (int at : new int[] {sec.start, sec.stmStart}) {
+                if (at == 0) continue;
+                if (!starts.add(at)) throw PdfObjError.syntax();
             }
             if (!sec.trailer.containsKey("Prev")) break;
             Object prev = dget(sec.trailer, "Prev");
@@ -375,19 +409,23 @@ final class PdfView {
         // A free row only in a hybrid section's stream hiding an older section's in-use object: readers disagree — per
         // the spec (this validator) null, the signer readers used to read the older object (they skipped the stream's
         // free row). Neither is "right", so it is rejected (docs/specs/hybrid-xref.md §R4).
-        for (int si = 0; si < v.sections.size(); si++) {
-            for (int num : v.sections.get(si).stmFree) {
-                if (from.getOrDefault(num, 0) != si) continue;
-                for (XrefSection old : v.sections.subList(si + 1, v.sections.size())) {
-                    if (inUse(ent(old.ents, num))) throw PdfObjError.syntax();
-                }
+        Set<Integer> older = new HashSet<>(); // ids in use in sections older than si (oldest to newest, linear)
+        for (int si = v.sections.size() - 1; si >= 0; si--) {
+            XrefSection sec = v.sections.get(si);
+            for (int num : sec.stmFree) {
+                if (from.getOrDefault(num, 0) == si && older.contains(num)) throw PdfObjError.syntax();
             }
+            for (Map.Entry<Integer, XrefEnt> e : sec.ents.entrySet()) if (inUse(e.getValue())) older.add(e.getKey());
         }
         v.trailer = v.sections.get(0).trailer;
         Object size = dget(v.trailer, "Size");
         if (!isInt(size)) throw PdfObjError.syntax();
+        // An object stream member's container is below /Size too (R1); the index < /N is checked by get().
         for (Map.Entry<Integer, XrefEnt> e : v.xref.entrySet()) {
-            if (inUse(e.getValue()) && (e.getKey() >= (Long) size || e.getKey() == 0)) throw PdfObjError.syntax();
+            XrefEnt x = e.getValue();
+            if ((inUse(x) && (e.getKey() >= (Long) size || e.getKey() == 0)) || (x.kind == ENT_COMP && x.off >= (Long) size)) {
+                throw PdfObjError.syntax();
+            }
         }
         return v;
     }
