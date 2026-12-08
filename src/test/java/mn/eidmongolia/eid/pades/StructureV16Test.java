@@ -242,18 +242,24 @@ public class StructureV16Test {
 
     @Test
     public void predictorLikeGo() {
-        // Rows PNG-Up encoded for /Columns 7 (the /W row). /Colors 2 /BitsPerComponent 16 are ignored by the Go library
-        // and the validator's reader: this reader must resolve the same table (it used rows of 14 bytes before).
+        // Rows PNG-Up encoded for /Columns 7 (the /W row): this reader resolves the same table as the Go library.
         List<String> objs = new ArrayList<>();
         objs.add("<< /Type /Catalog /Marker 42 >>");
         objs.add("<< /Other 1 >>");
-        for (String extra : new String[] {" /DecodeParms << /Predictor 12 /Columns 7 >>",
-            " /DecodeParms << /Predictor 12 /Columns 7 /Colors 2 /BitsPerComponent 16 >>"}) {
-            byte[] doc = xrefStreamDoc(objs, new int[0][], extra, true, true);
-            assertTrue(extra, accepted(doc));
-            PdfReader r = PdfReader.open(doc);
-            assertEquals(extra, 42L, (long) r.get(r.obj(new PdfRef(1, 0)).dict(), "Marker").asLong());
-            assertEquals(extra, 1L, (long) r.get(r.obj(new PdfRef(2, 0)).dict(), "Other").asLong());
+        String extra = " /DecodeParms << /Predictor 12 /Columns 7 >>";
+        byte[] doc0 = xrefStreamDoc(objs, new int[0][], extra, true, true);
+        assertTrue(extra, accepted(doc0));
+        PdfReader r = PdfReader.open(doc0);
+        assertEquals(extra, 42L, (long) r.get(r.obj(new PdfRef(1, 0)).dict(), "Marker").asLong());
+        assertEquals(extra, 1L, (long) r.get(r.obj(new PdfRef(2, 0)).dict(), "Other").asLong());
+        // /Colors 2 /BitsPerComponent 16: the Go library ignores them, the validator's xref view rejects them — the reader
+        // reads the xref like the validator (ca-eidmongolia-mn docs/specs/hybrid-xref.md), so the file is not signed.
+        try {
+            PdfReader.open(xrefStreamDoc(objs, new int[0][], " /DecodeParms << /Predictor 12 /Columns 7 /Colors 2 /BitsPerComponent 16 >>",
+                true, true));
+            fail("/Colors 2 read");
+        } catch (PdfException expected) {
+            // refused
         }
         // Any predictor but 12 (Go panics): the xref stream does not read.
         for (String p : new String[] {"1", "2", "10", "15"}) {
