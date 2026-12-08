@@ -15,7 +15,7 @@ Full documentation: <https://developer.eidmongolia.mn/#overview>.
 - Java 17+, **no runtime dependencies** — `java.security` + a small DER writer (no BouncyCastle, Jackson or Kotlin).
 - Thread-safe, no global state. PAdES uses the network only in `complete` (TSA, OCSP/CRL) and in `EidQr.verify`'s default OCSP.
 - **Full RP-API client** (`mn.eidmongolia.eid`, since 0.2.0): authentication, signing, sessions, the response validator
-  with OCSP revocation, PDF signature registration, organisation / person / e-Seal / token / share, the «My QR» client
+  with OCSP revocation, PDF signature registration, organisation / person / e-Seal / token, the «My QR» client
   and the «Sign in with eID» button backend — the same scope as the Go and TypeScript SDKs (support matrix below).
 - Validating a signed PDF (`EidPades.validatePdf`) — the same report as Go / TS (below).
 
@@ -281,7 +281,7 @@ PdfSignatureRegistered reg = eid.pdf().registerSignature(done.registration(s.ses
 input (no docID / cms, revIndex outside 1…16, phone without sessionID …) throws `IllegalArgumentException` before any
 request.
 
-### Organisation, person, e-Seal, token, share
+### Organisation, person, e-Seal, token
 
 - `organization()`: `getRepresentations(personEtsi)`, `sealGrants(personEtsi)`.
 - `person()` (PKI_READ): `certificates`, `devices`, `activity(etsi, ActivityQuery)`, `summary`, `children`.
@@ -292,7 +292,6 @@ request.
 - `token()`: `issueCertificate`, `previewCertificate`, `certificateResult`, `certificateInfo`, `authChallenge`,
   `authVerify` (r‖s signature and certificate checked by the validator's chain before anything is sent), static
   `verifyTokenCertificates`, `tokenAuthDigest`, `tokenLimitOf`.
-- `share(ShareRequest)` (multipart e-mail of a signed file; the CA does not keep it) and `shareInfo()`.
 - Path parameters (ETSI / session / request ids) that are empty, `.` or `..` are rejected before any request.
 
 ### My QR client
@@ -485,7 +484,7 @@ having none (status `EXPIRED`, callback `eid_error=expired`). Upgrading from 0.2
 | Sign (push, device link, linked, text), certificate choice | ✓ |
 | Validator (auth, sign, certificate choice), roots, OCSP checker, subject | ✓ |
 | PDF signature registration (`POST /pdf/signatures`) | ✓ |
-| Organisation, person (PKI_READ), e-Seal (certificate, grants, seal digest), token, share | ✓ |
+| Organisation, person (PKI_READ), e-Seal (certificate, grants, seal digest), token | ✓ |
 | My QR parse / verify / start / result / check | ✓ |
 | Sign-in button backend (JDK adapter; Servlet / Spring snippets) | ✓ |
 | PAdES prepare / complete / suggestPlacement / registration body | ✓ |

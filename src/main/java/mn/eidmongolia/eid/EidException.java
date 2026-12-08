@@ -696,62 +696,6 @@ public class EidException extends RuntimeException {
         }
     }
 
-    /**
-     * A POST /share CA error (Go {@code ShareError}): every 4xx/5xx except 401 ({@link Authentication}) and 403
-     * ({@link Forbidden}). An {@link Api}, so {@link #code()}, {@link #status()}, {@link #retryAfter()},
-     * {@link #retryable()} work as usual; {@link EidErrorCodes#SHARE} lists the codes. A non-JSON (proxy) body leaves the
-     * code "".
-     */
-    public static final class Share extends Api {
-        private static final long serialVersionUID = 1L;
-        private final String reason;
-        private final int sent;
-        private final int failed;
-        private final List<String> recipients;
-
-        Share(Api e) {
-            super(e.status(), e.code(), e.serverMessage(), e.body(), e.service(), e.retryAfter(), e.headers());
-            Object v = null;
-            try {
-                v = Json.parse(e.body());
-            } catch (IllegalArgumentException ignored) {
-                // not CA JSON
-            }
-            Json.Obj o = v instanceof Json.Obj ? (Json.Obj) v : new Json.Obj();
-            this.reason = o.optString("reason");
-            this.sent = (int) Math.max(0, Math.min(Integer.MAX_VALUE, o.optLong("sent", 0)));
-            this.failed = (int) Math.max(0, Math.min(Integer.MAX_VALUE, o.optLong("failed", 0)));
-            this.recipients = Dto.strings(o, "recipients");
-        }
-
-        @Override
-        public String getMessage() {
-            if (code().isEmpty()) return "eid: share " + status();
-            if (!reason.isEmpty()) return "eid: share " + status() + " " + code() + " (" + reason + ")";
-            return "eid: share " + status() + " " + code();
-        }
-
-        /** 422 FILE_NOT_SIGNED: no_signature | invalid | untrusted ({@link ShareRequest#REASON_NO_SIGNATURE} …); else "". */
-        public String reason() {
-            return reason;
-        }
-
-        /** 502 MAIL_FAILED: the number of e-mails sent. */
-        public int sent() {
-            return sent;
-        }
-
-        /** 502 MAIL_FAILED: the number that failed. */
-        public int failed() {
-            return failed;
-        }
-
-        /** 502 MAIL_FAILED: per recipient in {@link ShareRequest#to()} order, "sent" | "failed" — resend only the failed ones. */
-        public List<String> recipients() {
-            return recipients;
-        }
-    }
-
     // ── path masking (Go errors.go maskPath) ──
 
     private static final java.util.regex.Pattern IDENTIFIER_IN_PATH =

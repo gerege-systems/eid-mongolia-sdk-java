@@ -61,7 +61,6 @@ final class Routes {
     static final Route TOKEN_CERTIFICATE_RESULT = new Route("GET", "/token/certificate/{sessionID}");
     static final Route TOKEN_AUTH_CHALLENGE = new Route("POST", "/token/auth/challenge");
     static final Route TOKEN_AUTH_VERIFY = new Route("POST", "/token/auth/verify");
-    static final Route SHARE = new Route("POST", "/share");
     static final Route SEAL_CERTIFICATE = new Route("GET", "/seal/certificate/{orgEtsi}");
     static final Route SEAL_CERTIFICATE_REQUEST = new Route("POST", "/seal/certificate/{orgEtsi}");
     /** CA !483 (ORG_ONBOARDING §4.3); discovery: endpoints.seal.certificate_request. */
@@ -74,7 +73,7 @@ final class Routes {
     static final Route SEAL_GRANT_STATUS = new Route("GET", "/seal/grants/{grantId}");
     static final Route ORG_SEAL_GRANTS = new Route("GET", "/organization/seal-grants/etsi/{personEtsi}");
 
-    /** Not an RP-API action route: the discovery document (sessionTtl, share, seal switches). */
+    /** Not an RP-API action route: the discovery document (sessionTtl, seal switches). */
     static final String DISCOVERY_PATH = "/.well-known/eid";
 
     /** Every RP-API route the SDK covers (Go {@code rpRoutes}, same order) — for the contract test. */
@@ -90,7 +89,6 @@ final class Routes {
         PERSON_CERTIFICATES, PERSON_DEVICES, PERSON_ACTIVITY, PERSON_SUMMARY, PERSON_CHILDREN,
         TOKEN_CERTIFICATE, TOKEN_CERTIFICATE_RESULT,
         TOKEN_AUTH_CHALLENGE, TOKEN_AUTH_VERIFY,
-        SHARE,
         SEAL_CERTIFICATE, SEAL_CERTIFICATE_REQUEST, SEAL_CERTIFICATE_REQUEST_STATUS, SEAL, SEAL_REGISTRATIONS,
         SEAL_GRANTS, SEAL_GRANT_STATUS, ORG_SEAL_GRANTS);
 
