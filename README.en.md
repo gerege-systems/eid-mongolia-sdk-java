@@ -288,6 +288,7 @@ request.
 - `seal()`: `certificate`, `requestCertificate`, `certificateRequest`, `waitForCertificate`, `requestGrant`,
   `grantStatus`, `waitForGrant`, `seal(orgEtsi, digest, hash)` — the returned ECDSA signature is verified against the
   e-Seal certificate; `sealForDocument(orgEtsi, digest, docId, revIndex)` (the QR seal's reservation),
+  `sealBatch(orgEtsi, List<SealBatchItem>)` (1–100 digests in one call, `POST /seal/{orgEtsi}/batch`; every signature verified, order preserved),
   `registerSealedPdf(orgEtsi, registration)` (see «Sealing a PDF»); `isSealCertificate`.
 - `token()`: `issueCertificate`, `previewCertificate`, `certificateResult`, `certificateInfo`, `authChallenge`,
   `authVerify` (r‖s signature and certificate checked by the validator's chain before anything is sent), static
@@ -492,6 +493,7 @@ having none (status `EXPIRED`, callback `eid_error=expired`). Upgrading from 0.2
 | Seal stamp with QR (`SealOptions.qr`), docId rule for signed documents | ✓ golden v13 |
 | ValidatePDF (verify a signed PDF) | ✓ |
 | Seal registration (`POST /seal/{orgEtsi}/registrations`, `sealForDocument`) | ✓ |
+| Batch seal (`POST /seal/{orgEtsi}/batch`, `sealBatch`) | ✓ |
 
 ### Migrating from 0.1.x
 

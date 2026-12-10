@@ -33,6 +33,9 @@ public final class SealService implements DocumentSealer {
     /** The CA recommends 2–5 s. */
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(3);
 
+    /** The CA's bound of {@link #sealBatch} items per call. */
+    public static final int MAX_BATCH = 100;
+
     private static final Pattern UUID_LOWER = Pattern.compile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     /** The organisation identifier shape of the registration route (CA normalizeSealRegister). */
     private static final Pattern ORG_ETSI = Pattern.compile("^NTRMN-[0-9A-Z]{1,58}$");
@@ -211,6 +214,85 @@ public final class SealService implements DocumentSealer {
         }
         return new SealResult(r.optString("orgEtsi"), sigDer, sig.optString("signatureAlgorithm"), certDer, cert.optString("certificateLevel"),
             Dto.instant(r, "sealedAt", "POST /seal/…"), Dto.raw(res));
+    }
+
+    /**
+     * POST /seal/{orgEtsi}/batch: seals 1…{@value #MAX_BATCH} digests with the organisation's e-Seal in one call (CA
+     * dto.SealBatchRequest; same auth and {@code SEAL:<orgEtsi>} permission as {@link #seal}). All or nothing: any bad item
+     * → 400 REQUEST_INVALID "items[i]: …" and nothing is sealed. Every returned signature is verified over its item's
+     * digest with the response's certificate (an e-Seal certificate, as {@link #seal}); a count different from the
+     * request's → {@link EidException.Validation}. Chain / revocation are NOT checked here. Errors as {@link #seal} plus 503
+     * {@link EidErrorCodes#SEAL_BATCH_TIMEOUT} (not finished in 60 s, nothing sealed: retry the whole batch or a smaller
+     * one) and 429 RATE_LIMITED (300 digests per RP per minute, counted per digest; a batch larger than the remaining
+     * quota is rejected whole).
+     *
+     * @return {@link SealBatchResult#signatures()} in the order of {@code items}
+     * @throws IllegalArgumentException items null / empty / over {@value #MAX_BATCH}, or an item that {@link #seal} would
+     *     reject (digest length, docId / revIndex) (no request is sent)
+     */
+    public SealBatchResult sealBatch(String orgEtsi, java.util.List<SealBatchItem> items) {
+        if (items == null || items.isEmpty() || items.size() > MAX_BATCH) {
+            throw new IllegalArgumentException("eid: sealBatch: items 1–" + MAX_BATCH + " байх ёстой");
+        }
+        java.util.List<Object> wire = new java.util.ArrayList<>(items.size());
+        java.util.List<byte[]> digests = new java.util.ArrayList<>(items.size());
+        for (int i = 0; i < items.size(); i++) {
+            SealBatchItem it = items.get(i);
+            if (it == null) throw new IllegalArgumentException("eid: sealBatch: items[" + i + "] null");
+            HashAlgorithm h = it.hash() == null ? HashAlgorithm.SHA_256 : it.hash();
+            int size = Prehashed.hashLen(h.wireName());
+            if (it.digest() == null || it.digest().length != size) {
+                throw new IllegalArgumentException("eid: sealBatch: items[" + i + "]: digest нь " + h.wireName() + "-ийн урт (" + size + " байт) байх ёстой");
+            }
+            String docId = it.docId();
+            boolean ref = docId != null && !docId.isEmpty();
+            if (ref != (it.revIndex() != 0)
+                || (ref && (!UUID_LOWER.matcher(docId).matches() || it.revIndex() < 1 || it.revIndex() > PdfService.MAX_REV_INDEX))) {
+                throw new IllegalArgumentException("eid: sealBatch: items[" + i + "]: docId (жижиг үсгийн UUID) ба revIndex (1…16) хоёулаа эсвэл аль нь ч үгүй");
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("digest", Base64.getEncoder().encodeToString(it.digest()));
+            m.put("hashType", h.wireName().replace("-", ""));
+            if (ref) {
+                m.put("docId", docId);
+                m.put("revIndex", it.revIndex());
+            }
+            wire.add(m);
+            digests.add(it.digest());
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("items", wire);
+        String op = "POST /seal/…/batch";
+        RpHttp.Result res = http.postJson(Routes.SEAL_BATCH.expand(orgEtsi), body, null);
+        Json.Obj r = res.obj(op);
+        java.util.List<Object> sigs = r.optArr("signatures");
+        Json.Obj cert = r.optObj("cert");
+        if (sigs == null || sigs.size() != items.size() || cert == null || cert.optString("value").isEmpty()) {
+            throw new EidException.Validation(ValidationReasons.SEAL_RESPONSE, "seal batch хариунд signatures/cert алга эсвэл тоо таарахгүй");
+        }
+        byte[] certDer = b64(cert.optString("value"));
+        if (certDer == null) throw new EidException.Validation(ValidationReasons.SEAL_RESPONSE, "seal cert base64 биш");
+        Cert c;
+        try {
+            c = Cert.parse(certDer);
+        } catch (IllegalArgumentException e) {
+            throw new EidException.Validation(ValidationReasons.SEAL_RESPONSE, "seal cert задарсангүй", e);
+        }
+        if (!isSeal(c)) throw new EidException.Validation(ValidationReasons.SEAL_NOT_ESEAL, "хариуны гэрчилгээ e-Seal биш (KeyUsage)");
+        if (!c.isEc()) throw new EidException.Validation(ValidationReasons.SEAL_SIGNATURE, "seal гарын үсэг digest-тэй таарсангүй");
+        java.util.List<SealBatchResult.Signature> out = new java.util.ArrayList<>(sigs.size());
+        for (int i = 0; i < sigs.size(); i++) {
+            if (!(sigs.get(i) instanceof Json.Obj sig) || sig.optString("value").isEmpty()) {
+                throw new EidException.Validation(ValidationReasons.SEAL_RESPONSE, "seal batch signatures[" + i + "] алга");
+            }
+            byte[] sigDer = b64(sig.optString("value"));
+            if (sigDer == null) throw new EidException.Validation(ValidationReasons.SEAL_RESPONSE, "seal batch signatures[" + i + "] base64 биш");
+            if (!verifyEcdsaDer(c, digests.get(i), sigDer)) {
+                throw new EidException.Validation(ValidationReasons.SEAL_SIGNATURE, "seal batch signatures[" + i + "] digest-тэй таарсангүй");
+            }
+            out.add(new SealBatchResult.Signature(sigDer, sig.optString("signatureAlgorithm")));
+        }
+        return new SealBatchResult(r.optString("orgEtsi"), out, certDer, cert.optString("certificateLevel"), Dto.instant(r, "sealedAt", op), Dto.raw(res));
     }
 
     /**

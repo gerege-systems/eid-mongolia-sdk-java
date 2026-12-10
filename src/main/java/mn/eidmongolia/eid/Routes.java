@@ -66,6 +66,8 @@ final class Routes {
     /** CA !483 (ORG_ONBOARDING §4.3); discovery: endpoints.seal.certificate_request. */
     static final Route SEAL_CERTIFICATE_REQUEST_STATUS = new Route("GET", "/seal/certificate/{orgEtsi}/requests/{requestId}");
     static final Route SEAL = new Route("POST", "/seal/{orgEtsi}");
+    /** Batch seal (CA 2026-12-10); discovery: endpoints.seal.seal_batch. */
+    static final Route SEAL_BATCH = new Route("POST", "/seal/{orgEtsi}/batch");
     /** Organisation-seal PAdES registration (CA V158); discovery: endpoints.seal.registration. */
     static final Route SEAL_REGISTRATIONS = new Route("POST", "/seal/{orgEtsi}/registrations");
     /** RP-initiated seal grant request (CA V156); discovery: endpoints.seal.grants, organization.seal_grants. */
@@ -89,7 +91,7 @@ final class Routes {
         PERSON_CERTIFICATES, PERSON_DEVICES, PERSON_ACTIVITY, PERSON_SUMMARY, PERSON_CHILDREN,
         TOKEN_CERTIFICATE, TOKEN_CERTIFICATE_RESULT,
         TOKEN_AUTH_CHALLENGE, TOKEN_AUTH_VERIFY,
-        SEAL_CERTIFICATE, SEAL_CERTIFICATE_REQUEST, SEAL_CERTIFICATE_REQUEST_STATUS, SEAL, SEAL_REGISTRATIONS,
+        SEAL_CERTIFICATE, SEAL_CERTIFICATE_REQUEST, SEAL_CERTIFICATE_REQUEST_STATUS, SEAL, SEAL_BATCH, SEAL_REGISTRATIONS,
         SEAL_GRANTS, SEAL_GRANT_STATUS, ORG_SEAL_GRANTS);
 
     /**

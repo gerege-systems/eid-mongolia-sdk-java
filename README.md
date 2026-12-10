@@ -286,7 +286,8 @@ PdfSignatureRegistered reg = eid.pdf().registerSignature(done.registration(s.ses
 - `person()` (PKI_READ): `certificates`, `devices`, `activity(etsi, ActivityQuery)`, `summary`, `children`.
 - `seal()`: `certificate`, `requestCertificate`, `certificateRequest`, `waitForCertificate`, `requestGrant`,
   `grantStatus`, `waitForGrant`, `seal(orgEtsi, digest, hash)` — буцсан ECDSA гарын үсгийг e-Seal гэрчилгээгээр
-  шалгана; `sealForDocument(orgEtsi, digest, docId, revIndex)` (QR-тэй тамганы нөөц), `registerSealedPdf(orgEtsi,
+  шалгана; `sealForDocument(orgEtsi, digest, docId, revIndex)` (QR-тэй тамганы нөөц),
+  `sealBatch(orgEtsi, List<SealBatchItem>)` (1–100 digest нэг дуудлагаар, `POST /seal/{orgEtsi}/batch`; гарын үсэг бүрийг шалгаж, дарааллыг хадгална), `registerSealedPdf(orgEtsi,
   registration)` («PDF-д тамга дарах»-ыг үз); `isSealCertificate`.
 - `token()`: `issueCertificate`, `previewCertificate`, `certificateResult`, `certificateInfo`, `authChallenge`,
   `authVerify` (r‖s гарын үсэг ба гэрчилгээг илгээхээс өмнө validator-ийн гинжээр шалгана), static
@@ -488,6 +489,7 @@ callback `eid_error=expired`). 0.2.0-оос шинэчлэхэд явагдаж 
 | QR-тэй тамганы дардас (`SealOptions.qr`), гарын үсэгтэй баримтын docId дүрэм | ✓ golden v13 |
 | ValidatePDF (гарын үсэгтэй PDF шалгах) | ✓ |
 | Тамганы бүртгэл (`POST /seal/{orgEtsi}/registrations`, `sealForDocument`) | ✓ |
+| Багц тамга (`POST /seal/{orgEtsi}/batch`, `sealBatch`) | ✓ |
 
 ### 0.1.x-ээс шилжих
 
