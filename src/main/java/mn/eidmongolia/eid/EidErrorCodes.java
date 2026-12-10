@@ -94,7 +94,10 @@ public final class EidErrorCodes {
     public static final String SEAL_NOT_FOUND = "SEAL_NOT_FOUND";
     /** 409: the docId / revIndex reserved when sealing ({@link SealService#sealForDocument}) differ from the registration. */
     public static final String SEAL_DOC_MISMATCH = "SEAL_DOC_MISMATCH";
-    /** 409: the docID is reserved at a lower position by another, unregistered QR seal (until it is registered or 7 days). */
+    /**
+     * 409: the docID is reserved at a lower position by another, unregistered QR seal (until it is registered or 24 hours
+     * after the reservation).
+     */
     public static final String DOC_ID_RESERVED = "DOC_ID_RESERVED";
 
     // Token certificate issuance (409, and 400 APP_ATTESTATION_INVALID; also the session's tokenCertificate.errorCode).
