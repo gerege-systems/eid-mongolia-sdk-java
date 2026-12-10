@@ -299,7 +299,8 @@ public final class SealService implements DocumentSealer {
      * POST /seal/{orgEtsi} {digest, hashType: SHA256, docId, revIndex} (CA V158; Go {@code SealForDocument}, TS
      * {@code sealForDocument}): {@link #seal(String, byte[], HashAlgorithm)} plus the QR seal's document reservation — the
      * stamp's QR ({@code /verify/<docId>/<revIndex>}) cannot be taken by another registration (the CA blocks the docId's
-     * later positions with DOC_ID_CONFLICT / DOC_ID_RESERVED for 7 days while the reservation is unregistered). SHA-256
+     * later positions with DOC_ID_CONFLICT / DOC_ID_RESERVED for 24 hours while the reservation is unregistered; the
+     * registration right lasts 7 days, but a seal registered after 24 hours may have lost its position). SHA-256
      * digests only. A registration whose docID / revIndex differ from the reservation → 409
      * {@link EidException.SealDocMismatch}. {@link mn.eidmongolia.eid.pades.EidPades#sealPdf} calls it for
      * {@code SealOptions.qr(true)}.
