@@ -51,6 +51,8 @@ public final class EidErrorCodes {
     public static final String SEAL_REQUEST_NOT_FOUND = "SEAL_REQUEST_NOT_FOUND";
     /** 503: the operator switched the seal service off platform-wide — never retryable. */
     public static final String SEAL_SERVICE_DISABLED = "SEAL_SERVICE_DISABLED";
+    /** 503 (POST /seal/{orgEtsi}/batch): not finished in 60 s, nothing sealed — retry the whole batch or a smaller one. */
+    public static final String SEAL_BATCH_TIMEOUT = "SEAL_BATCH_TIMEOUT";
     /** {@link EidException.Api#service()} of {@link #SEAL_SERVICE_DISABLED}: certificate issuance. */
     public static final String SEAL_SERVICE_ISSUANCE = "issuance";
     /** {@link EidException.Api#service()} of {@link #SEAL_SERVICE_DISABLED}: sealing. */
@@ -150,6 +152,9 @@ public final class EidErrorCodes {
     public static final List<String> SEAL = List.of(ORG_NOT_ACTIVE, SEAL_NOT_ISSUED, SEAL_CERT_REVOKED,
         SEAL_KEY_UNAVAILABLE, SEAL_CERT_EXPIRED, SEAL_CERT_NOT_YET_VALID, SEAL_APPROVER_UNAVAILABLE,
         SEAL_REQUEST_NOT_FOUND, SEAL_SERVICE_DISABLED);
+
+    /** Codes only {@link SealService#sealBatch} adds to {@link #SEAL} (400 REQUEST_INVALID and 429 RATE_LIMITED excluded). */
+    public static final List<String> SEAL_BATCH = List.of(SEAL_BATCH_TIMEOUT);
 
     /** Seal grant codes (Go {@code SealGrantErrorCodes}, same order; 400 REQUEST_INVALID and 429 RATE_LIMITED excluded). */
     public static final List<String> SEAL_GRANT = List.of(RP_NOT_REGISTERED, NOT_ORG_CEO, AUTH_SESSION_NOT_FOUND,

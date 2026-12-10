@@ -284,7 +284,8 @@ revIndex 不在 1…16、手机签名缺少 sessionID …）会在发出任何�
 - `person()`（PKI_READ）：`certificates`、`devices`、`activity(etsi, ActivityQuery)`、`summary`、`children`。
 - `seal()`：`certificate`、`requestCertificate`、`certificateRequest`、`waitForCertificate`、`requestGrant`、
   `grantStatus`、`waitForGrant`、`seal(orgEtsi, digest, hash)`——用 e-Seal 证书验证返回的 ECDSA 签名；
-  `sealForDocument(orgEtsi, digest, docId, revIndex)`（带 QR 印章的预留）、`registerSealedPdf(orgEtsi, registration)`
+  `sealForDocument(orgEtsi, digest, docId, revIndex)`（带 QR 印章的预留）、
+  `sealBatch(orgEtsi, List<SealBatchItem>)`（一次调用盖 1–100 个摘要，`POST /seal/{orgEtsi}/batch`；逐个验证签名并保持顺序）、`registerSealedPdf(orgEtsi, registration)`
   （见「为 PDF 加盖电子印章」）；`isSealCertificate`。
 - `token()`：`issueCertificate`、`previewCertificate`、`certificateResult`、`certificateInfo`、`authChallenge`、
   `authVerify`（发送前用 validator 的证书链检查 r‖s 签名与证书），静态方法 `verifyTokenCertificates`、
@@ -475,6 +476,7 @@ cookie）；使用 `insecureCookie`、`cookieDomain` 或其他 `cookiePath` 时�
 | 带 QR 的印章图案（`SealOptions.qr`）、已签名文档的 docId 规则 | ✓ golden v13 |
 | ValidatePDF（验证已签名 PDF） | ✓ |
 | 印章登记（`POST /seal/{orgEtsi}/registrations`、`sealForDocument`） | ✓ |
+| 批量印章（`POST /seal/{orgEtsi}/batch`、`sealBatch`） | ✓ |
 
 ### 从 0.1.x 迁移
 

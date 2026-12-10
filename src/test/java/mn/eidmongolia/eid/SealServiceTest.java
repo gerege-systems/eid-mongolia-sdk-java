@@ -90,6 +90,149 @@ public class SealServiceTest {
         assertTrue(v.verify(r.signature()));
     }
 
+    /** The CA's batch answer: signatures[i] signs items[i]'s digest, cert once. */
+    static FakeRp batchReply(KeyPair key, byte[] certDer) {
+        return new FakeRp(q -> {
+            Json.Obj b = (Json.Obj) Json.parse(q.body());
+            if (!Set.of("items").containsAll(b.keySet())) return FakeRp.json(400, "{\"code\":\"REQUEST_INVALID\"}");
+            StringBuilder sigs = new StringBuilder();
+            for (Object o : b.optArr("items")) {
+                Json.Obj it = (Json.Obj) o;
+                if (!CA_SEAL_FIELDS.containsAll(it.keySet())) return FakeRp.json(400, "{\"code\":\"REQUEST_INVALID\"}");
+                byte[] digest = Base64.getDecoder().decode(it.optString("digest"));
+                String alg = "ecdsa-with-" + it.optString("hashType");
+                if (sigs.length() > 0) sigs.append(',');
+                sigs.append("{\"value\":\"").append(Base64.getEncoder().encodeToString(signDigest(key, digest)))
+                    .append("\",\"signatureAlgorithm\":\"").append(alg).append("\"}");
+            }
+            return FakeRp.json(200, "{\"orgEtsi\":\"" + ORG + "\",\"signatures\":[" + sigs + "],\"cert\":{\"value\":\""
+                + Base64.getEncoder().encodeToString(certDer) + "\",\"certificateLevel\":\"QUALIFIED\"},\"sealedAt\":\"2026-12-10T04:05:06Z\"}");
+        });
+    }
+
+    @Test
+    public void sealBatchOrderAndVerify() throws Exception {
+        Object[] c = sealCert(TestCerts.KU_NON_REPUDIATION);
+        KeyPair key = (KeyPair) c[0];
+        byte[] der = (byte[]) c[1];
+        FakeRp rp = batchReply(key, der);
+        byte[] d1 = sha256("a");
+        byte[] d2 = sha256("b");
+        byte[] d3 = new byte[48];
+        d3[0] = 7;
+        String doc = "6f0c2b9e-3a1d-4c55-9b7e-0a1b2c3d4e5f";
+        SealBatchResult r = rp.client().seal().sealBatch(ORG, List.of(new SealBatchItem(d1), new SealBatchItem(d2, null, doc, 2),
+            new SealBatchItem(d3, HashAlgorithm.SHA_384)));
+        FakeRp.assertRequest(rp.last(), "POST", "/seal/" + ORG + "/batch");
+        assertEquals("Bearer " + FakeRp.CREDS.apiSecret(), rp.last().headers().get("Authorization"));
+        String b64a = Base64.getEncoder().encodeToString(d1);
+        String b64b = Base64.getEncoder().encodeToString(d2);
+        String b64c = Base64.getEncoder().encodeToString(d3);
+        FakeRp.assertJsonEquals("body", "{\"items\":[{\"digest\":\"" + b64a + "\",\"hashType\":\"SHA256\"},{\"digest\":\"" + b64b
+            + "\",\"hashType\":\"SHA256\",\"docId\":\"" + doc + "\",\"revIndex\":2},{\"digest\":\"" + b64c + "\",\"hashType\":\"SHA384\"}]}",
+            rp.lastBody());
+        assertEquals(ORG, r.orgEtsi());
+        assertArrayEquals(der, r.certificate());
+        assertEquals("QUALIFIED", r.certificateLevel());
+        assertEquals(Instant.parse("2026-12-10T04:05:06Z"), r.sealedAt());
+        assertFalse(r.rawJson().isEmpty());
+        assertEquals(3, r.signatures().size());
+        assertEquals("ecdsa-with-SHA256", r.signatures().get(0).signatureAlgorithm());
+        assertEquals("ecdsa-with-SHA384", r.signatures().get(2).signatureAlgorithm());
+        byte[][] ds = {d1, d2, d3};
+        for (int i = 0; i < 3; i++) {
+            Signature v = Signature.getInstance("NONEwithECDSA");
+            v.initVerify(key.getPublic());
+            v.update(ds[i]);
+            assertTrue("signatures[" + i + "]", v.verify(r.signatures().get(i).signature()));
+        }
+    }
+
+    @Test
+    public void sealBatchRejectsBadInputClientSide() {
+        Object[] c = sealCert(TestCerts.KU_NON_REPUDIATION);
+        FakeRp rp = batchReply((KeyPair) c[0], (byte[]) c[1]);
+        SealService s = rp.client().seal();
+        List<SealBatchItem> over = new ArrayList<>();
+        for (int i = 0; i < SealService.MAX_BATCH + 1; i++) over.add(new SealBatchItem(new byte[32]));
+        List<List<SealBatchItem>> bad = new ArrayList<>();
+        bad.add(null);
+        bad.add(List.of());
+        bad.add(over);
+        bad.add(List.of(new SealBatchItem(new byte[32]), new SealBatchItem(new byte[31])));
+        bad.add(List.of(new SealBatchItem(new byte[32], HashAlgorithm.SHA_384)));
+        bad.add(List.of(new SealBatchItem(new byte[32], null, "6F0C2B9E-3A1D-4C55-9B7E-0A1B2C3D4E5F", 1)));
+        bad.add(List.of(new SealBatchItem(new byte[32], null, "6f0c2b9e-3a1d-4c55-9b7e-0a1b2c3d4e5f", 0)));
+        for (List<SealBatchItem> items : bad) {
+            try {
+                s.sealBatch(ORG, items);
+                fail("accepted");
+            } catch (IllegalArgumentException expected) {
+                // ok
+            }
+        }
+        assertEquals("no request", 0, rp.seen.size());
+        List<SealBatchItem> max = new ArrayList<>(over.subList(0, SealService.MAX_BATCH));
+        assertEquals(SealService.MAX_BATCH, s.sealBatch(ORG, max).signatures().size());
+    }
+
+    @Test
+    public void sealBatchResponseChecksAndErrors() {
+        Object[] c = sealCert(TestCerts.KU_NON_REPUDIATION);
+        KeyPair key = (KeyPair) c[0];
+        byte[] der = (byte[]) c[1];
+        List<SealBatchItem> two = List.of(new SealBatchItem(sha256("a")), new SealBatchItem(sha256("b")));
+        // A signature over another digest.
+        byte[] other = sha256("zzz");
+        String good = Base64.getEncoder().encodeToString(signDigest(key, sha256("a")));
+        String wrong = Base64.getEncoder().encodeToString(signDigest(key, other));
+        String certB64 = Base64.getEncoder().encodeToString(der);
+        String tail = "],\"cert\":{\"value\":\"" + certB64 + "\",\"certificateLevel\":\"QUALIFIED\"},\"sealedAt\":\"2026-12-10T04:05:06Z\"}";
+        try {
+            FakeRp.reply(200, "{\"orgEtsi\":\"" + ORG + "\",\"signatures\":[{\"value\":\"" + good + "\"},{\"value\":\"" + wrong + "\"}" + tail)
+                .client().seal().sealBatch(ORG, two);
+            fail("wrong signature accepted");
+        } catch (EidException.Validation e) {
+            assertEquals(ValidationReasons.SEAL_SIGNATURE, e.reason());
+        }
+        try {
+            FakeRp.reply(200, "{\"orgEtsi\":\"" + ORG + "\",\"signatures\":[{\"value\":\"" + good + "\"}" + tail)
+                .client().seal().sealBatch(ORG, two);
+            fail("count mismatch accepted");
+        } catch (EidException.Validation e) {
+            assertEquals(ValidationReasons.SEAL_RESPONSE, e.reason());
+        }
+        try {
+            FakeRp.reply(400, "{\"code\":\"REQUEST_INVALID\",\"error\":\"items[1]: digest нь давхардсан\"}").client().seal().sealBatch(ORG, two);
+            fail("400");
+        } catch (EidException.RequestInvalid e) {
+            assertEquals(400, e.status());
+            assertTrue(e.getMessage(), e.getMessage().contains("items[1]"));
+        }
+        try {
+            FakeRp.reply(503, "{\"code\":\"SEAL_BATCH_TIMEOUT\",\"error\":\"хугацаа дууслаа\"}").client().seal().sealBatch(ORG, two);
+            fail("503");
+        } catch (EidException.Api e) {
+            assertEquals(EidErrorCodes.SEAL_BATCH_TIMEOUT, e.code());
+            assertEquals(503, e.status());
+        }
+        try {
+            FakeRp.reply(403, "{\"code\":\"FORBIDDEN\",\"error\":\"SEAL permission алга\"}").client().seal().sealBatch(ORG, two);
+            fail("403");
+        } catch (EidException.Forbidden expected) {
+            // ok
+        }
+        FakeRp rl = new FakeRp(q -> new EidHttpResponse(429, Map.of("Retry-After", List.of("7")),
+            "{\"code\":\"RATE_LIMITED\",\"error\":\"хэт олон\"}".getBytes(StandardCharsets.UTF_8)));
+        try {
+            rl.client().seal().sealBatch(ORG, two);
+            fail("429");
+        } catch (EidException.Api e) {
+            assertTrue(e.retryable());
+            assertEquals(Duration.ofSeconds(7), e.retryAfter());
+        }
+    }
+
     // Go TestSeal_HashTypes (+ the CA V158 docId / revIndex members)
     @Test
     public void hashTypesAndDocRef() {

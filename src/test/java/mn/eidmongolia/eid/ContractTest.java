@@ -136,6 +136,7 @@ public class ContractTest {
         Set<String> known = new HashSet<>(EidErrorCodes.SEAL);
         known.addAll(EidErrorCodes.SEAL_GRANT);
         known.addAll(EidErrorCodes.SEAL_REGISTER);
+        known.addAll(EidErrorCodes.SEAL_BATCH);
         Map<String, Set<String>> named = new HashMap<>();
         List<String> unknown = new ArrayList<>();
         for (int i = 0; i < seal.keys.size(); i++) {
@@ -199,6 +200,16 @@ public class ContractTest {
         TreeSet<String> ca = new TreeSet<>();
         for (Object o : codes) ca.add((String) o);
         assertEquals("CA ↔ SDK тамганы бүртгэлийн кодын олонлог", ca, new TreeSet<>(EidErrorCodes.SEAL_REGISTER));
+    }
+
+    /** endpoints.seal.seal_batch = "POST &lt;base&gt;/seal/{orgEtsi}/batch …" (CA 2026-12-10). */
+    @Test
+    public void sealBatch() {
+        String rpBase = discovery.optString("rp_api_base");
+        Json.Obj seal = discovery.optObj("endpoints").optObj("seal");
+        assertNotNull("endpoints.seal", seal);
+        String desc = seal.optString("seal_batch");
+        assertTrue("endpoints.seal.seal_batch: " + desc, desc.startsWith("POST " + rpBase + Routes.SEAL_BATCH.path()));
     }
 
     /**
