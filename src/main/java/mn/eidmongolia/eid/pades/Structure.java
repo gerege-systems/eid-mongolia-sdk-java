@@ -705,6 +705,9 @@ final class Structure {
                 xrefData(b, p, end, info);
                 return;
             }
+            // An object stream never has an image codec, and the reader resolves the reference before it looks at the
+            // codec's name (a cycle) — fail closed.
+            if (!info.parmsElemRefs.isEmpty()) throw new Failure();
             if (info.filters == 0) {
                 // unfiltered — the data is the rest of the file; the work charge uses a direct /Length when present
                 long n = end - p;
