@@ -324,6 +324,8 @@ final class Structure {
         final boolean dict;
         boolean expectKey;
         String key = "";
+        /** Completed elements of an array. */
+        int n;
 
         Frame(boolean dict, boolean expectKey) {
             this.dict = dict;
@@ -339,10 +341,16 @@ final class Structure {
         boolean indirect;
         // /DecodeParms predictor parameters (Go objStmInfo, corpus v16), checked for every top-level dictionary:
         // parmsRef — any reference inside /DecodeParms (rejected on xref streams); parmsLibRef — a reference the reader
-        // resolves (a /DecodeParms array element, a parameter dictionary's /Predictor or /Columns); columnsBad — a
+        // resolves (a parameter dictionary's /Predictor or /Columns); parmsElemRefs — indices of /DecodeParms array elements
+        // that are references, accepted only where /Filter names an image codec (parmsElemsOK); columnsBad — a
         // /Columns that is not an integer ≥ 1; columnsMax — the largest integer /Columns.
         boolean parmsRef;
         boolean parmsLibRef;
+        final List<Integer> parmsElemRefs = new ArrayList<>();
+        /** Names of the /Filter array (the last duplicate key wins). */
+        List<String> filterNames = new ArrayList<>();
+        /** Element indices of /Filter or /DecodeParms cannot be relied on (fail closed). */
+        boolean pairOdd;
         boolean columnsBad;
         long columnsMax;
         long first;
@@ -358,7 +366,24 @@ final class Structure {
         long size;
         boolean sizeSet;
         long length = -1;
+
+        /**
+         * Every referenced element belongs to an image codec, named directly at the same /Filter index (scanners write
+         * /Filter [/FlateDecode /DCTDecode] /DecodeParms [null 7 0 R]).
+         */
+        boolean parmsElemsOK() {
+            for (int i : parmsElemRefs) {
+                if (pairOdd || i >= filterNames.size() || !IMAGE_FILTERS.contains(filterNames.get(i))) return false;
+            }
+            return true;
+        }
     }
+
+    /**
+     * Image codecs the reader (PdfReader, Go applyFilter) never decodes: it stops with "unknown filter" before looking at
+     * their parameters, so no /Predictor row is allocated.
+     */
+    private static final Set<String> IMAGE_FILTERS = Set.of("DCTDecode", "JBIG2Decode", "CCITTFaxDecode", "JPXDecode");
 
     private static final Set<String> HEADER_KEYS = Set.of("Type", "Filter", "DecodeParms", "N", "First");
 
@@ -409,13 +434,14 @@ final class Structure {
                             if (trailer) sections++;
                             // Any stream's (and dictionary's) /DecodeParms: /Columns a direct integer 1…2^20, no reference
                             // the reader resolves — the reader may open a stream before looking at its /Type.
-                            if (info.parmsLibRef || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new Failure();
+                            if (info.parmsLibRef || !info.parmsElemsOK() || info.columnsBad || info.columnsMax > MAX_STREAM_COLUMNS) throw new Failure();
                             if (allowStream && !trailer && info.typ.equals("XRef")) xrefStm(info);
                             if (allowStream && (info.typ.equals("ObjStm") || info.typ.equals("XRef") || info.indirect)) objStm(b, end, l, info);
                             return;
                         }
                         Frame last = stack.get(stack.size() - 1);
                         last.expectKey = last.dict;
+                        last.n++;
                         continue;
                     }
                     if (tok == Tok.NAME) {
@@ -437,7 +463,9 @@ final class Structure {
                         if (stack.size() == 1 && stack.get(0).dict && stack.get(0).key.equals("Filter")) {
                             info.filter = ""; // the last duplicate key wins; array names are counted below
                             info.filters = 0;
+                            info.filterNames = new ArrayList<>();
                         }
+                        if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter")) info.pairOdd = true;
                         if (stack.size() == 1 && stack.get(0).dict && stack.get(0).key.equals("W")) {
                             info.w = new ArrayList<>();
                             info.wSet = true;
@@ -472,12 +500,17 @@ final class Structure {
                                     if (sn >= 2 && stack.get(0).dict && stack.get(0).key.equals("DecodeParms")) {
                                         info.parmsRef = true;
                                         Frame lf = stack.get(sn - 1);
-                                        if (sn == 2 && !stack.get(1).dict || lf.dict && (lf.key.equals("Predictor") || lf.key.equals("Columns"))) {
+                                        if (sn == 2 && !lf.dict) {
+                                            info.parmsElemRefs.add(lf.n);
+                                        } else if (lf.dict && (lf.key.equals("Predictor") || lf.key.equals("Columns"))) {
                                             info.parmsLibRef = true;
                                         }
                                     }
                                     // /Filter [6 0 R] — the reader resolves it and decodes (fail closed).
-                                    if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter")) info.indirect = true;
+                                    if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter")) {
+                                        info.indirect = true;
+                                        info.pairOdd = true;
+                                    }
                                     // a /W or /Index reference (the array or an element) — the reader does not resolve it
                                     if ((stack.size() == 1 || stack.size() == 2) && stack.get(0).dict) {
                                         if (stack.get(0).key.equals("W")) {
@@ -490,6 +523,10 @@ final class Structure {
                                     }
                                     done = true; // a reference = one value
                                 } else if (t3 == Tok.WORD && l.v.equals("obj")) {
+                                    if (!stack.isEmpty() && stack.get(0).dict
+                                        && (stack.get(0).key.equals("Filter") || stack.get(0).key.equals("DecodeParms"))) {
+                                        info.pairOdd = true;
+                                    }
                                     continue; // doubled `N G obj` — the next value continues this object
                                 }
                             }
@@ -511,6 +548,7 @@ final class Structure {
                 if (stack.isEmpty()) return;
                 Frame last = stack.get(stack.size() - 1);
                 if (last.dict) last.expectKey = true;
+                else last.n++;
             }
         }
 
@@ -528,6 +566,7 @@ final class Structure {
                         if (tok == Tok.NAME) info.typ = v;
                         break;
                     case "Filter":
+                        info.filterNames = new ArrayList<>();
                         if (tok == Tok.NAME) {
                             info.filter = v;
                             info.filters = 1;
@@ -572,6 +611,12 @@ final class Structure {
             } else if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter") && !stack.get(1).dict && tok == Tok.NAME) {
                 info.filter = v;
                 info.filters++;
+                info.filterNames.add(v);
+            } else if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("Filter")) {
+                info.pairOdd = true;
+            } else if (stack.size() == 2 && stack.get(0).dict && stack.get(0).key.equals("DecodeParms") && !stack.get(1).dict
+                && !(tok == Tok.WORD && v.equals("null"))) {
+                info.pairOdd = true;
             } else if (stack.size() == 2 && stack.get(0).dict && !stack.get(1).dict && (stack.get(0).key.equals("W") || stack.get(0).key.equals("Index"))) {
                 boolean ok = tok == Tok.WORD && isInt(v);
                 long n = ok ? parseInt64(v) : 0;
@@ -660,6 +705,9 @@ final class Structure {
                 xrefData(b, p, end, info);
                 return;
             }
+            // An object stream never has an image codec, and the reader resolves the reference before it looks at the
+            // codec's name (a cycle) — fail closed.
+            if (!info.parmsElemRefs.isEmpty()) throw new Failure();
             if (info.filters == 0) {
                 // unfiltered — the data is the rest of the file; the work charge uses a direct /Length when present
                 long n = end - p;

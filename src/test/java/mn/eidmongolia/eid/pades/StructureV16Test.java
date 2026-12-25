@@ -64,6 +64,34 @@ public class StructureV16Test {
         assertFalse("a dictionary without a stream counts too", accepted(latin1("%PDF-1.7\n1 0 obj\n<< /DecodeParms << /Columns -7 >> >>\nendobj\n%%EOF\n")));
     }
 
+    /** A /DecodeParms array reference is accepted only for an image codec (Go TestCheckStructureImageParmsRef). */
+    @Test
+    public void imageParmsReference() {
+        assertTrue("scanner image: Flate + DCT, [null ref]", accepted(streamDoc("/Filter [/FlateDecode /DCTDecode] /DecodeParms [null 2 0 R]")));
+        assertTrue("/DecodeParms before /Filter", accepted(streamDoc("/DecodeParms [null 2 0 R] /Filter [/FlateDecode /DCTDecode]")));
+        assertTrue("single image codec", accepted(streamDoc("/Filter [/JBIG2Decode] /DecodeParms [2 0 R]")));
+        assertTrue("CCITT and JPX", accepted(streamDoc("/Filter [/CCITTFaxDecode /JPXDecode] /DecodeParms [2 0 R 2 0 R]")));
+        assertTrue("a direct parameter dictionary before the reference", accepted(streamDoc("/Filter [/FlateDecode /DCTDecode] /DecodeParms [<< /Predictor 12 /Columns 8 >> 2 0 R]")));
+        assertFalse("the reference belongs to FlateDecode", accepted(streamDoc("/Filter [/FlateDecode /DCTDecode] /DecodeParms [2 0 R null]")));
+        assertFalse("both elements, one FlateDecode", accepted(streamDoc("/Filter [/DCTDecode /FlateDecode] /DecodeParms [2 0 R 2 0 R]")));
+        assertFalse("other filter name", accepted(streamDoc("/Filter [/LZWDecode] /DecodeParms [2 0 R]")));
+        assertFalse("abbreviated filter name", accepted(streamDoc("/Filter [/DCT] /DecodeParms [2 0 R]")));
+        assertFalse("no /Filter", accepted(streamDoc("/DecodeParms [2 0 R]")));
+        assertFalse("/Filter is a name", accepted(streamDoc("/Filter /DCTDecode /DecodeParms [2 0 R]")));
+        assertFalse("/Filter is a reference", accepted(streamDoc("/Filter 2 0 R /DecodeParms [2 0 R]")));
+        assertFalse("/Filter holds a reference", accepted(streamDoc("/Filter [2 0 R /DCTDecode] /DecodeParms [null 2 0 R]")));
+        assertFalse("/Filter holds a null", accepted(streamDoc("/Filter [null /DCTDecode] /DecodeParms [null 2 0 R]")));
+        assertFalse("/Filter holds an array", accepted(streamDoc("/Filter [[/FlateDecode] /DCTDecode] /DecodeParms [null 2 0 R]")));
+        assertFalse("more parameters than filters", accepted(streamDoc("/Filter [/DCTDecode] /DecodeParms [null 2 0 R]")));
+        assertFalse("the last duplicate /Filter counts", accepted(streamDoc("/Filter [/DCTDecode] /Filter [/FlateDecode] /DecodeParms [2 0 R]")));
+        assertFalse("a duplicate /Filter null", accepted(streamDoc("/Filter [/DCTDecode] /Filter null /DecodeParms [2 0 R]")));
+        assertFalse("a scalar parameter element", accepted(streamDoc("/Filter [/FlateDecode /DCTDecode] /DecodeParms [5 2 0 R]")));
+        assertFalse("/Columns reference beside an image codec", accepted(streamDoc("/Filter [/DCTDecode] /DecodeParms [<< /Columns 2 0 R >>]")));
+        assertFalse("/Columns over the limit beside an image codec", accepted(streamDoc("/Filter [/DCTDecode] /DecodeParms [<< /Columns 1048577 >>]")));
+        assertFalse("/Type /ObjStm", accepted(streamDoc("/Type /ObjStm /N 1 /First 4 /Filter [/DCTDecode] /DecodeParms [2 0 R]")));
+        assertFalse("/Type /XRef", accepted(streamDoc("/Type /XRef /Size 1 /W [1 1 1] /Filter [/DCTDecode] /DecodeParms [2 0 R]")));
+    }
+
     @Test
     public void predictorColumnsXrefStream() {
         assertTrue("xref Columns 64", accepted(xrefDoc("/DecodeParms << /Predictor 12 /Columns 64 >>")));
